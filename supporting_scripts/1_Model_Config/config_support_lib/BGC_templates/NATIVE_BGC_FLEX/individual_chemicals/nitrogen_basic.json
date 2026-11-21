@@ -1,0 +1,124 @@
+{
+    "_DESCRIPTION": "Basic Nitrogen Cycle - pure first-order reaction network ORG_N -> NH4-N -> NO3-N -> N2_loss with constant rates and NO host-model dependencies (no temperature, moisture or light terms). Intended for testing host-model coupling mechanics (transport, mass balance, solver) independently of host forcing.",
+    "_REFERENCE": "Chapra (2008) Surface Water-Quality Modeling (first-order N transformations); same structure as nitrogen_simple.json without the temperature correction",
+    "_VERSION": "1.0",
+    "CHEMICAL_SPECIES": {
+        "LIST": {
+            "1": "NH4-N",
+            "2": "NO3-N",
+            "3": "ORG_N",
+            "4": "N2_loss"
+        },
+        "BGC_GENERAL_MOBILE_SPECIES": [
+            "NH4-N",
+            "NO3-N",
+            "ORG_N"
+        ],
+        "_LIST_DESCRIPTIONS": {
+            "NH4-N": "Ammonium nitrogen",
+            "NO3-N": "Nitrate nitrogen",
+            "ORG_N": "Organic nitrogen (dissolved + particulate)",
+            "N2_loss": "N2 loss to atmosphere (immobile accumulation pool, closes the N budget)"
+        }
+    },
+    "CYCLING_FRAMEWORKS": {
+        "BASIC_N_CYCLE": {
+            "_DESCRIPTION": "Three-step first-order nitrogen cycle, constant rates, no host dependencies",
+            "LIST_TRANSFORMATIONS": {
+                "1": "MINERALIZATION",
+                "2": "NITRIFICATION",
+                "3": "DENITRIFICATION"
+            },
+            "1": {
+                "_NAME": "MINERALIZATION",
+                "CONSUMED": "ORG_N",
+                "PRODUCED": "NH4-N",
+                "KINETICS": [
+                    "k_min * ORG_N",
+                    "1/day"
+                ],
+                "PARAMETER_NAMES": [
+                    "k_min"
+                ],
+                "PARAMETER_VALUES": {
+                    "k_min": 0.05
+                },
+                "_PARAMETERS_INFO": {
+                    "k_min": {
+                        "VALUE": 0.05,
+                        "UNITS": "1/day",
+                        "RANGE": [
+                            0.02,
+                            0.2
+                        ],
+                        "DESCRIPTION": "Organic N mineralization rate (constant)"
+                    }
+                }
+            },
+            "2": {
+                "_NAME": "NITRIFICATION",
+                "CONSUMED": "NH4-N",
+                "PRODUCED": "NO3-N",
+                "KINETICS": [
+                    "k_nitrif * NH4-N",
+                    "1/day"
+                ],
+                "PARAMETER_NAMES": [
+                    "k_nitrif"
+                ],
+                "PARAMETER_VALUES": {
+                    "k_nitrif": 0.15
+                },
+                "_PARAMETERS_INFO": {
+                    "k_nitrif": {
+                        "VALUE": 0.15,
+                        "UNITS": "1/day",
+                        "RANGE": [
+                            0.01,
+                            0.5
+                        ],
+                        "DESCRIPTION": "Nitrification rate (constant). Not 2*k_min, so NH4-N and ORG_N trajectories stay distinguishable when started from equal initial conditions"
+                    }
+                }
+            },
+            "3": {
+                "_NAME": "DENITRIFICATION",
+                "CONSUMED": "NO3-N",
+                "PRODUCED": "N2_loss",
+                "KINETICS": [
+                    "k_denitrif * NO3-N",
+                    "1/day"
+                ],
+                "PARAMETER_NAMES": [
+                    "k_denitrif"
+                ],
+                "PARAMETER_VALUES": {
+                    "k_denitrif": 0.02
+                },
+                "_NOTES": "N2_loss is a sink (lost to atmosphere)",
+                "_PARAMETERS_INFO": {
+                    "k_denitrif": {
+                        "VALUE": 0.02,
+                        "UNITS": "1/day",
+                        "RANGE": [
+                            0.001,
+                            0.1
+                        ],
+                        "DESCRIPTION": "Denitrification rate (constant)"
+                    }
+                }
+            }
+        }
+    },
+    "_COMPARTMENT_ASSIGNMENT": {
+        "SOIL": [
+            "BASIC_N_CYCLE"
+        ],
+        "RIVER": [
+            "BASIC_N_CYCLE"
+        ],
+        "LAKE": [
+            "BASIC_N_CYCLE"
+        ]
+    }
+}
