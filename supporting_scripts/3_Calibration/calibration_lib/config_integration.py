@@ -979,6 +979,28 @@ def _dir2save(model_config: Dict[str, Any]):
     return d
 
 
+def calibration_observations_stale(model_config: Dict[str, Any], csv_path: str) -> bool:
+    """True when a prepared ``calibration_observations.csv`` is older than the
+    basin-clipped observations the model-config step wrote (i.e. the model
+    config was re-run, e.g. with another observation source, after the CSV was
+    prepared). A missing CSV is not "stale" (callers prepare it anyway); when the
+    clipped observations cannot be found, an existing CSV is kept."""
+    if not csv_path or not os.path.isfile(csv_path):
+        return False
+    try:
+        d = _obs_sources_lib().find_clipped_obs_dir(_dir2save(model_config))
+    except Exception:
+        return False
+    if not d or not os.path.isdir(d):
+        return False
+    newest = 0.0
+    for fn in os.listdir(d):
+        p = os.path.join(d, fn)
+        if os.path.isfile(p):
+            newest = max(newest, os.path.getmtime(p))
+    return newest > os.path.getmtime(csv_path)
+
+
 def load_clipped_obs_frame(model_config: Dict[str, Any], log=None):
     """The basin-clipped observations the model-config step wrote for this run
     (``openwq_in/obs_clipped_data/`` or the legacy ``grqa_clipped_data/``) as
@@ -2217,7 +2239,9 @@ def get_species_observation_availability(
         species_list = [species_list]
     species_list = list(species_list)
 
-    source = model_config.get("observation_data_source", "skip")
+    # the template's observation_data_sources list (legacy singular key first),
+    # resolved the same way as get_observation_config
+    source = get_observation_config(model_config).get("source", "skip")
     result: Dict[str, Dict[str, Any]] = {}
 
     if source == "skip":

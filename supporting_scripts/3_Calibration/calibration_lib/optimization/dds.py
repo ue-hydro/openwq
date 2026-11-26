@@ -522,6 +522,99 @@ class ParallelDDS:
                                 f"chains ({eval_num} evaluations)")
         )
 
+    def optimize_async(self,
+                       chain_objective: Callable[[np.ndarray, int, int], float],
+                       initial_point: np.ndarray = None,
+                       callback: Callable[[int, float, np.ndarray], None] = None
+                       ) -> DDSResult:
+        """Run each chain on its own: a chain evaluates its next candidate as
+        soon as its previous evaluation has finished, instead of waiting for
+        the slowest chain of a round (as :meth:`optimize` does).
+
+        The chains share nothing (own seed, own current best), so every chain
+        draws exactly the candidates it draws in :meth:`optimize` and the result
+        is the same; only the order in which evaluations finish differs.
+
+        ``chain_objective(x, eval_num, chain)`` evaluates one candidate.
+        ``eval_num`` is the candidate's number in the lockstep schedule
+        (``step * n_chains + chain``), so evaluation folders are numbered as in
+        :meth:`optimize`. It runs on the chain's thread; the caller serialises
+        any shared work inside it.
+        """
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        n, n_steps = self.n_chains, self.evals_per_chain
+        lock = threading.Lock()
+        stop = threading.Event()
+        x_best = [None] * n
+        f_best = [np.inf] * n
+        history = []
+        done = [0]
+        total = n * n_steps
+
+        def _record(eval_num, f, x, c):
+            # caller holds the lock
+            history.append((eval_num, f, x.copy(), c))
+            done[0] += 1
+            g = int(np.argmin(f_best))
+            if callback:
+                callback(done[0] - 1, f_best[g], x_best[g])
+            if done[0] % n == 0 or done[0] == total:
+                logger.info(f"ParallelDDS (chains on their own): {done[0]}/{total} "
+                            f"evaluations done, global best = {f_best[g]:.6f}")
+
+        def _run_chain(c):
+            chain = self.chains[c]
+            if c == 0 and initial_point is not None:
+                x = np.clip(initial_point, self.bounds[:, 0], self.bounds[:, 1])
+            else:
+                x = chain._random_point()
+            f = chain_objective(x, c, c)
+            with lock:
+                x_best[c], f_best[c] = x, f
+                _record(c, f, x, c)
+            for i in range(1, n_steps):
+                if stop.is_set():
+                    return
+                # same dimension-perturbation schedule as optimize()
+                prob = 1.0 - np.log(i) / np.log(n_steps)
+                cand = chain._perturb(x_best[c], prob)
+                en = i * n + c
+                fc = chain_objective(cand, en, c)
+                with lock:
+                    if fc < f_best[c]:              # greedy per-chain acceptance
+                        x_best[c], f_best[c] = cand, fc
+                    _record(en, fc, cand, c)
+
+        def _guarded(c):
+            try:
+                _run_chain(c)
+            except BaseException:
+                stop.set()                          # other chains stop after their current run
+                raise
+
+        logger.info(f"ParallelDDS: {n} chains run on their own "
+                    f"({n_steps} evaluations each, no lockstep rounds)")
+        with ThreadPoolExecutor(max_workers=n) as ex:
+            futures = [ex.submit(_guarded, c) for c in range(n)]
+        errors = [fu.exception() for fu in futures if fu.exception() is not None]
+        if errors:
+            raise errors[0]
+
+        history.sort(key=lambda h: h[0])
+        gbest = int(np.argmin(f_best))
+        return DDSResult(
+            best_params=x_best[gbest],
+            best_objective=f_best[gbest],
+            param_names=self.param_names,
+            history=history,
+            n_evaluations=len(history),
+            converged=False,
+            convergence_reason=(f"Completed {n} parallel DDS chains "
+                                f"({len(history)} evaluations, chains on their own)")
+        )
+
 
 class ParallelRandom:
     """Random search that evaluates points in parallel batches.

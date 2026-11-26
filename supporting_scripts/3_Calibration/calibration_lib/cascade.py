@@ -237,14 +237,21 @@ def run_cascade(**call) -> Dict[str, Any]:
 
     # ── zones ──
     obs_csv = str(work_dir / "calibration_observations.csv")
-    if not os.path.isfile(obs_csv):
+    try:
+        from . import config_integration as _ci
+    except ImportError:                              # pragma: no cover
+        import config_integration as _ci
+    # prepare it when missing, or rebuild it when the model config was re-run
+    # since (newer clipped observations); a resume keeps the zones' own file
+    if not os.path.isfile(obs_csv) or (
+            not resume and _ci.calibration_observations_stale(network_cfg, obs_csv)):
         try:
-            try:
-                from . import config_integration as _ci
-            except ImportError:                      # pragma: no cover
-                import config_integration as _ci
-            _ci.prepare_calibration_observations_csv(network_cfg, str(work_dir),
-                                                     log=lambda *a, **k: None)
+            _p = _ci.prepare_calibration_observations_csv(network_cfg, str(work_dir),
+                                                          log=lambda *a, **k: None)
+            # a user CSV already in objective format is returned as-is (not
+            # copied into the work folder): use the path the function returns
+            if _p and os.path.isfile(str(_p)) and not os.path.isfile(obs_csv):
+                obs_csv = str(_p)
         except Exception as e:
             logger.warning(f"cascade: could not prepare the observation CSV: {e}")
     zones = wq_zones.load_zones(str(work_dir)) if resume else None
@@ -414,6 +421,20 @@ def run_cascade(**call) -> Dict[str, Any]:
         c["cascade_progress"] = _progress(stage_dir, label, reach_ids)
         logger.info("Cascade progress: %s", c["cascade_progress"])
         c["resume"] = resume and stage_dir.exists()
+        # The observations were matched to the river network once, above (the
+        # zones are built from them). Give every stage that same file instead of
+        # letting each stage re-match every source record (same inputs, same
+        # result; ~12 min of single-core work per stage on large basins). The
+        # copy sits where the stage's reports look for it.
+        if not c.get("observation_data_path") and os.path.isfile(obs_csv):
+            _stage_obs = stage_dir / "calibration_observations.csv"
+            try:
+                if (not _stage_obs.is_file()
+                        or _stage_obs.stat().st_size != os.path.getsize(obs_csv)):
+                    shutil.copy2(obs_csv, _stage_obs)
+                c["observation_data_path"] = str(_stage_obs)
+            except OSError as e:
+                logger.debug(f"cascade: stage re-prepares observations ({e})")
         c.pop("cascade", None)
         return run_calibration(**c)
 
@@ -439,6 +460,13 @@ def run_cascade(**call) -> Dict[str, Any]:
     # ── one stage per level ──
     n_stage = int(cfg.get("stage_evaluations") or call.get("max_evaluations") or 100)
     inherit = cfg.get("inherit", "global")
+    # Deepest level to calibrate (None = all levels; 0 = the global stage only).
+    # Stages already run below it are left on disk untouched; a later run with
+    # a deeper (or no) max_level and --resume continues from where this stops.
+    max_level = cfg.get("max_level")
+    max_level = None if max_level in (None, "") else int(max_level)
+    last_dir = g_dir
+    n_levels_run = 0
 
     # Where the zone values of the monthly load multipliers start: "observed"
     # (default) = the observed seasonal cycle at the zone's station, so the
@@ -446,7 +474,7 @@ def run_cascade(**call) -> Dict[str, Any]:
     # shape fitted to all stations at once, often dominated by one month).
     load_start = str(cfg.get("load_shape_start", "observed")).lower()
     month_start: Dict[int, Dict[str, Dict[int, float]]] = {}
-    if load_start == "observed":
+    if load_start == "observed" and (max_level is None or max_level >= 1):
         month_params = [p for p in zone_params if str(p.get("file_type")) == "ss_seasonal_month"]
         groups: Dict[str, Dict[int, float]] = {}
         for p in month_params:
@@ -483,6 +511,10 @@ def run_cascade(**call) -> Dict[str, Any]:
     stage_no = 1
     for level, zone_ids in enumerate(zones["levels"], start=1):
         if not zone_params:
+            break
+        if max_level is not None and level > max_level:
+            logger.info("Cascade: stopping after level %d (max_level); levels %d-%d not calibrated in this run",
+                        max_level, level, len(zones["levels"]))
             break
         stage_dir = work_dir / f"stage_{stage_no:02d}_level{level}"
         stations = sorted(station_of[z] for z in zone_ids)
@@ -524,12 +556,17 @@ def run_cascade(**call) -> Dict[str, Any]:
                                   "fit": _station_fit(stage_dir, call.get("objective_function", "KGE"))})
         summary["zone_values"] = {k: {str(z): v for z, v in d.items()} for k, d in zone_values.items()}
         _save_summary()
+        last_dir = stage_dir
+        n_levels_run += 1
         stage_no += 1
 
     # ── optional polish: every zone value free, all stations ──
+    # (only after the full cascade: with max_level set, the deeper zones have no values yet)
     n_polish = int(cfg.get("polish_evaluations") or 0)
-    last_dir = work_dir / (f"stage_{stage_no-1:02d}_level{len(zones['levels'])}" if zone_params else "stage_00_global")
-    if zone_params and n_polish > 0:
+    all_levels_run = n_levels_run == len(zones["levels"])
+    if zone_params and n_polish > 0 and not all_levels_run:
+        logger.info("Cascade: polish stage skipped (max_level=%s stops before the last level)", max_level)
+    if zone_params and n_polish > 0 and all_levels_run:
         stage_dir = work_dir / f"stage_{stage_no:02d}_polish"
         free, fixed = [], [dict(f) for f in global_fixed
                            if f["name"] not in zone_values or _row_zoned(f)]
@@ -579,5 +616,5 @@ def run_cascade(**call) -> Dict[str, Any]:
     last_best = _best_params(last_dir)
     return {"best_params": combined, "best_objective": None, "results_dir": str(res_dir),
             "cascade": summary, "last_stage": str(last_dir),
-            "n_evaluations": sum(int(cfg.get("stage_evaluations") or 0) for _ in zones["levels"]) + n_global,
+            "n_evaluations": n_stage * n_levels_run + n_global,
             "last_stage_best": last_best}
