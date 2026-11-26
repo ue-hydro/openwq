@@ -792,6 +792,16 @@ def get_model_sim_period(model_config: Dict[str, Any],
                 "sim_end": m2.group(1).strip(),
                 "hostmodel": hostmodel or "mizuroute"}
 
+    # LISFLOOD settings XML: <textvar name="StepStart" value="02/01/2015 00:00">
+    # (dates as DD/MM/YYYY HH:MM; a step number instead of a date is not resolved)
+    m1 = re.search(r'name="StepStart"\s+value="(\d{2})/(\d{2})/(\d{4})(?:\s+(\d{2}:\d{2}))?"', text)
+    m2 = re.search(r'name="StepEnd"\s+value="(\d{2})/(\d{2})/(\d{4})(?:\s+(\d{2}:\d{2}))?"', text)
+    if m1 and m2:
+        def _iso(m):
+            return f"{m.group(3)}-{m.group(2)}-{m.group(1)} {m.group(4) or '00:00'}"
+        return {"sim_start": _iso(m1), "sim_end": _iso(m2),
+                "hostmodel": hostmodel or "lisflood"}
+
     return None
 
 
@@ -1453,6 +1463,10 @@ def get_spatial_mapping(model_config: Dict[str, Any]) -> Dict[str, Any]:
     if hostmodel == 'summa':
         default_h5_key = 'hruId'
         default_shp_key = 'segId' if coupled_river else 'HRU_ID'
+    elif hostmodel == 'lisflood':
+        # openwq_py bridge: cell id = LISFLOOD cell index, HDF5 dataset "cell"
+        default_h5_key = 'cell'
+        default_shp_key = 'cell'
     else:
         default_h5_key = 'reachID'
         default_shp_key = 'SegId'

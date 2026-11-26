@@ -110,6 +110,13 @@ file_manager_path = (
     "BakerCreek_2x2_example/settings/testCase_cameo_case3.control_E5evap"
 )
 
+# docker-compose.yml of the openWQ container (Docker runtime): the report's
+# run commands name its container and volume mount.
+#   None -> resolved from this openWQ clone (default).
+# For hostmodel = "lisflood" leave None: LISFLOOD-openWQ runs natively through
+# openWQ's Python bridge (openwq_py), not in a container.
+docker_compose_path = None
+
 
 # ──────────────────────────────────────────────────────────────────────────────
 #  SECTION 2: COMPUTATIONAL SETTINGS
@@ -532,7 +539,8 @@ species_dependency = True
 #    so you can line up hydrology and water quality on the SAME id. It must:
 #      • be a column in THIS shapefile (one id per sub-catchment / HRU),
 #      • match the ids openWQ writes to its HDF5 output (mizuRoute: reachID = segId;
-#        SUMMA: the HRU/GRU id), and
+#        SUMMA: the HRU/GRU id; LISFLOOD: cell = the openWQ cell id of a LISFLOOD
+#        cell, i.e. its index in LISFLOOD's mask order, HDF5 dataset "cell"), and
 #      • also exist as a column in the river-network shapefile below
 #        (river_network_shapefile) so the report's interactive map can join the two.
 #    A mismatch silently drops loads → all-zero / unmapped output.
@@ -547,6 +555,9 @@ ss_method_copernicus_basins_hrus = {
 # (river_network_mapping_key, default "SegId") that joins simulated per-reach
 # results and observation gauges onto the map.
 #  ⚠ It must contain the SAME mapping_key column as the basin shapefile above.
+# LISFLOOD: one line per channel cell (cell centre -> downstream cell centre) with
+#   the column "cell" (= openWQ cell id, the ids of the HDF5 outputs and of the
+#   LISFLOOD cells); set river_network_mapping_key = "cell".
 # Set to None to skip the map, or provide a path to .shp or .gpkg.
 # Basin polygons are automatically loaded from ss_method_copernicus_basins_hrus above.
 river_network_shapefile = "/Users/diogocosta/Documents/openwq_code/diogo_test/mizuRoute-OpenWQ/route/build/openwq/openwq/bin/mizuroute_in/shapefiles/mizuSegId.shp"   # e.g., "/path/to/river_network.shp"
@@ -831,6 +842,7 @@ open_report = True   # Automatically open the report in your browser when done.
 #   "SegId"    - mizuRoute reach segment IDs (RAVEN-style shapefiles)
 #   "COMID"    - NHDPlus comID identifiers
 #   "reachID"  - already-tagged reach IDs
+#   "cell"     - LISFLOOD channel cells (openWQ cell id = HDF5 "cell" dataset)
 river_network_mapping_key = None
 
 # ── Observation data source(s) ──
@@ -942,6 +954,7 @@ user_observation_csv = None   # e.g., "/path/to/my_observations.csv"
 #   None or []                    → show observations for ALL compartments (no filter)
 #   ["RIVER_NETWORK_REACHES"]     → mizuRoute river reaches only
 #   ["RUNOFF"]                    → SUMMA runoff compartment only
+#   ["CHANNEL"]                   → LISFLOOD channel (river) cells only
 #   ["RUNOFF", "SCALARAQUIFER"]   → multiple compartments
 #
 # Available compartment names (must match compartments_and_cells keys):

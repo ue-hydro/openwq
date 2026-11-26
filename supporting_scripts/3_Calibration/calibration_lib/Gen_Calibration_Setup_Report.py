@@ -1348,7 +1348,8 @@ def generate_interactive_setup(
             logger.warning(f"Could not discover cell dimensions: {_e}")
             _cell_dims = None
         _rt_default = _runtime_default_for_this_machine(
-            container_config.get("container_runtime", "docker"))
+            container_config.get("container_runtime", "docker"),
+            hostmodel=model_config.get("hostmodel", ""))
         H.append(_build_interactive_settings_section(
             _rt_default,
             hostmodel=model_config.get("hostmodel", ""),
@@ -1397,8 +1398,11 @@ def generate_interactive_setup(
         try:
             _prep_csv = os.path.join(calibration_work_dir or "",
                                      "calibration_observations.csv")
+            # also rebuild it when the model config was re-run since (newer
+            # clipped observations), so counts, zones and the run use them
             if (calibration_work_dir and obs_source in ("grqa", "user_csv")
-                    and not os.path.isfile(_prep_csv)):
+                    and (not os.path.isfile(_prep_csv)
+                         or _ci.calibration_observations_stale(model_config, _prep_csv))):
                 _ci.prepare_calibration_observations_csv(
                     model_config, calibration_work_dir,
                     log=lambda *a, **k: None)
@@ -1484,10 +1488,28 @@ def generate_interactive_setup(
             except ImportError:                          # pragma: no cover
                 import wq_zones as _wqz
             if _wqz.find_topology(model_config) is not None:
+                # zones over the calibration window the report opens with (the
+                # stations a stage scores are those with observations in it)
                 _cascade_info = _wqz.delineate(
                     model_config,
                     os.path.join(str(calibration_work_dir or ""), "calibration_observations.csv"),
-                    species_list, min_obs=20)
+                    species_list, min_obs=20,
+                    period=(tuple(default_calibration_period)
+                            if default_calibration_period else None))
+                # per-species observation dates of the card's stations, so the
+                # target / validation roles follow the window, the minimum
+                # number of observations and the target species live
+                _cst = {str(z["station_reach"]) for z in _cascade_info.get("zones", [])}
+                _cst |= {str(r["station_reach"]) for r in _cascade_info.get("rejected", [])}
+                _cobs = {}
+                for _sp in (species_list or []):
+                    _d = _ci.get_observation_dates_by_reach(
+                        model_config, work_dir=calibration_work_dir,
+                        target_species=[_sp], max_per_reach=10 ** 7)
+                    _d = {k: v for k, v in _d.items() if k in _cst}
+                    if _d:
+                        _cobs[str(_sp)] = _d
+                _cascade_info["obs_dates_by_species"] = _cobs
         except Exception as _e:
             logger.warning(f"Sub-basin cascade card not built: {_e}")
             _cascade_info = None
@@ -1613,7 +1635,9 @@ def generate_interactive_setup(
         H.append('<div class="tab-panel" data-tab="execution">')
         H.append(_build_interactive_execution_section(
             _rt_default,
-            hpc_defaults=_hpc_defaults))
+            hpc_defaults=_hpc_defaults,
+            hostmodel=model_config.get("hostmodel", ""),
+            native_command=_lisflood_replay_command(model_config)))
         H.append('</div>')
 
         H.append('</div>')  # config-pane
@@ -2098,6 +2122,13 @@ def generate_interactive_setup(
             "remap_ok": bool(_remap_ok),
             "keep_dirs": _keep_dirs,
             "container_prefix": _container_prefix,
+            # LISFLOOD (runtime "native"): the host model + its settings XML,
+            # whose OpenWQRecordDir / StepStart the calibration reads (zone
+            # topology, model period), so the re-point step rewrites it too.
+            "hostmodel": str((model_config or {}).get("hostmodel") or "").strip().lower(),
+            "lisflood_xml": (str((model_config or {}).get("file_manager_path") or "")
+                             if str((model_config or {}).get("hostmodel") or "").strip().lower()
+                             == "lisflood" else ""),
         }
 
         H.append(f"""
@@ -2119,6 +2150,23 @@ def generate_interactive_setup(
       <input type="radio" name="submit_mode" value="aggregate" onchange="updateSubmitAll()">
       Aggregate &mdash; one command submits this calibration PLUS the ones you list below, each as its
       own independent job (its own wall-time &amp; <code>--resume</code>).</label>
+    <label style="display:block;margin:.12rem 0;font-size:.8rem;cursor:pointer;">
+      <input type="radio" name="submit_mode" value="pack" onchange="updateSubmitAll()">
+      Pack &mdash; ONE job runs this calibration AND the ones you list below side by side on the same
+      node, so their runs keep all its cores busy (each uses its own <em>Parallel model runs</em>).</label>
+    <div id="packBox" style="display:none;margin-top:.5rem;">
+      <p style="margin:.1rem 0 .2rem;font-size:.76rem;color:var(--text2);">
+        Run scripts (<code>..._run.py</code>) of the other calibrations to run in this job, one per
+        line: the local path you saved each to (auto-mapped to <code>$HPC_BASE</code>), or a path
+        already relative to <code>$HPC_BASE</code>. Deploy each one first with steps 3.3 + 3.4 of
+        ITS own setup report. Their parallel runs together may exceed the node's cores: the
+        operating system shares the cores, so none sits idle while another calibration waits.</p>
+      <textarea id="sibling_runs" rows="3" oninput="updateSubmitAll()"
+        placeholder="/path/to/basins/danube/0_LISFLOOD_OPENWQ_calibration/calibration_config_danube_run.py"
+        style="width:100%;box-sizing:border-box;background:var(--code-bg,#1e293b);color:#e2e8f0;
+        border:1px solid var(--code-border,#334155);border-radius:6px;padding:.4rem .6rem;
+        font-family:'JetBrains Mono',monospace;font-size:.72rem;line-height:1.5;"></textarea>
+    </div>
     <div id="submitAllBox" style="display:none;margin-top:.5rem;">
       <p style="margin:.1rem 0 .2rem;font-size:.76rem;color:var(--text2);">
         Other <code>.sbatch</code> files to submit together (one per line). Paste the local path you
@@ -2633,7 +2681,62 @@ def _discover_cell_dims(output_dir, species_list=None):
     return (nx, ny, nz)
 
 
-def _runtime_default_for_this_machine(configured: str) -> str:
+def _lisflood_replay_command(model_config: Dict[str, Any]) -> str:
+    """Default model command of a LISFLOOD-openWQ calibration (runtime
+    "native"): one evaluation replays the LISFLOOD fluxes recorded by the
+    coupling recorder (``OpenWQRecordDir`` of the LISFLOOD settings XML =
+    ``file_manager_path``) through openWQ's Python bridge (``replay.py`` next
+    to the fork's ``lisf1.py`` = ``executable_path``), with this evaluation's
+    openWQ inputs. ``{eval_dir}`` / ``{master_json}`` are filled per evaluation.
+    The Python is the one the openwq_py build was made for: ``OWQ_PYTHON`` if
+    set, else a ``python3.X`` (X from the build's file name) of this conda
+    installation, else ``python3``. Empty string for other hosts."""
+    import glob as _glob
+    import re as _re
+    import shutil as _sh
+    import sys as _sys
+    from pathlib import Path
+    if str(model_config.get("hostmodel") or "").strip().lower() != "lisflood":
+        return ""
+    exe = str(model_config.get("executable_path") or "")
+    replay = os.path.join(os.path.dirname(os.path.abspath(exe)), "lisflood", "openwq", "replay.py") if exe else ""
+    record = ""
+    xml = str(model_config.get("file_manager_path") or "")
+    if xml and os.path.isfile(xml):
+        m = _re.search(r'name="OpenWQRecordDir"\s+value="([^"]+)"',
+                       open(xml, encoding="utf-8", errors="ignore").read())
+        record = m.group(1) if m else ""
+    py = os.environ.get("OWQ_PYTHON", "")
+    if not py and replay:
+        builds = _glob.glob(os.path.join(os.path.dirname(replay), "openwq_py.cpython-3*"
+                                         + ("-darwin.so" if _sys.platform == "darwin" else "-linux-gnu.so")))
+        m = _re.search(r"cpython-3(\d+)", os.path.basename(builds[0])) if builds else None
+        if m:
+            minor = m.group(1)
+            base = Path(_sys.base_prefix)
+            root = base.parent.parent if base.parent.name == "envs" else base
+            cands = [str(c) for c in sorted(root.glob(f"envs/*/bin/python3.{minor}"))]
+            _w = _sh.which(f"python3.{minor}")
+            if _w:
+                cands.append(_w)
+            # the first one that can load the build (and numpy, which replay.py needs)
+            import subprocess as _sp
+            _probe = ("import sys; sys.path.insert(0, %r); import numpy, openwq_py"
+                      % os.path.dirname(replay))
+            for c in cands:
+                try:
+                    if _sp.run([c, "-c", _probe], capture_output=True, timeout=60).returncode == 0:
+                        py = c
+                        break
+                except Exception:
+                    continue
+    py = py or "python3"
+    return (f"cd {{eval_dir}} && {py} {replay or '<path to replay.py>'} "
+            f"{record or '<OpenWQRecordDir of the LISFLOOD settings>'} "
+            "{master_json} --no-budget --diag-dir {eval_dir}")
+
+
+def _runtime_default_for_this_machine(configured: str, hostmodel: str = "") -> str:
     """Container runtime the setup report should pre-select.
 
     The configured value (model config / HPC settings) is a hint; what
@@ -2646,6 +2749,10 @@ def _runtime_default_for_this_machine(configured: str) -> str:
     with a runtime MISMATCH on the first run.
     """
     import shutil as _sh
+    # LISFLOOD-openWQ runs through openWQ's Python bridge on this machine
+    # (replay of the recorded LISFLOOD fluxes), not in a container
+    if str(hostmodel or "").strip().lower() == "lisflood":
+        return "native"
     cfg = str(configured or "docker").strip().lower()
     if cfg not in ("docker", "apptainer"):
         cfg = "docker"
@@ -2981,6 +3088,8 @@ _HPC_KEY_ALIASES = {
     "apptainer_sif_path_on_hpc": "sif_hpc",
     "openwq_repo_path_on_hpc":   "hpc_openwq_dir",
     "executable_path_on_hpc":    "hpc_exe",
+    "lisflood_repo_path_on_hpc": "hpc_lisflood_dir",
+    "replay_python_on_hpc":      "hpc_replay_python",
     "slurm_walltime":            "slurm_time",
     "slurm_cpus_per_task":       "slurm_cpus",
     "slurm_mem_per_node":        "slurm_mem",
@@ -3019,7 +3128,9 @@ def _load_hpc_settings(path: Optional[str] = None) -> Dict[str, Any]:
 
 def _build_interactive_execution_section(
         container_runtime_default: str = "docker",
-        hpc_defaults: Optional[Dict[str, Any]] = None) -> str:
+        hpc_defaults: Optional[Dict[str, Any]] = None,
+        hostmodel: str = "",
+        native_command: str = "") -> str:
     """Model-execution backend + HPC / Apptainer settings (own tab).
 
     Moved out of the Settings tab so the execution choices live together.
@@ -3044,11 +3155,32 @@ def _build_interactive_execution_section(
     except (TypeError, ValueError):
         _slurm_cpus_default = 4
 
-    # Container-runtime selector: two mutually-exclusive buttons (not a dropdown).
+    # Container-runtime selector: mutually-exclusive buttons (not a dropdown).
+    # A third one, "Native (LISFLOOD replay)", for hosts run through openWQ's
+    # Python bridge on this machine (hostmodel "lisflood").
+    _is_lisflood = str(hostmodel or "").strip().lower() == "lisflood"
+    _rt_choices = ("docker", "apptainer", "native") if _is_lisflood else ("docker", "apptainer")
     _rt = (container_runtime_default
-           if container_runtime_default in ("docker", "apptainer") else "docker")
+           if container_runtime_default in _rt_choices else "docker")
     _rt_docker_cls = "rt-btn rt-active" if _rt == "docker" else "rt-btn"
     _rt_appt_cls   = "rt-btn rt-active" if _rt == "apptainer" else "rt-btn"
+    _rt_native_cls = "rt-btn rt-active" if _rt == "native" else "rt-btn"
+    _native_btn = (f"""
+                    <button type="button" class="{_rt_native_cls}" data-rt="native"
+                        onclick="setRuntime('native')">&#128187;&nbsp;Native (LISFLOOD replay)</button>"""
+                   if _is_lisflood else "")
+    _native_cmd_html = (f"""
+        <div class="form-row" id="nativeCommandRow" style="{'' if _rt == 'native' else 'display:none;'}">
+            <div class="form-group" style="flex:1 1 100%;">
+                <label for="native_command_template">Model command (Native)</label>
+                <input type="text" id="native_command_template" value="{html_lib.escape(native_command, quote=True)}"
+                    style="width:100%;font-family:monospace;font-size:.8rem;" oninput="updateScript()">
+                <div class="hint" style="margin-top:.3rem;">One evaluation = replay of the LISFLOOD
+                    fluxes recorded by the coupling recorder (OpenWQRecordDir of the LISFLOOD settings)
+                    with this evaluation's openWQ inputs, through openWQ's Python bridge.
+                    <code>{{eval_dir}}</code> and <code>{{master_json}}</code> are filled per evaluation.</div>
+            </div>
+        </div>""" if _is_lisflood else "")
     # Stale-folder handling defaults to the runtime: docker -> prompt (interactive),
     # apptainer -> clean (HPC/batch jobs can't answer an interactive prompt).
     _stale_default = "clean" if _rt == "apptainer" else "prompt"
@@ -3067,7 +3199,7 @@ def _build_interactive_execution_section(
                     <button type="button" class="{_rt_docker_cls}" data-rt="docker"
                         onclick="setRuntime('docker')">&#128051;&nbsp;Docker</button>
                     <button type="button" class="{_rt_appt_cls}" data-rt="apptainer"
-                        onclick="setRuntime('apptainer')">&#128230;&nbsp;Apptainer</button>
+                        onclick="setRuntime('apptainer')">&#128230;&nbsp;Apptainer</button>{_native_btn}
                 </div>
                 <input type="hidden" id="container_runtime" value="{_rt}">
                 <div class="hint" style="margin-top:.3rem;">How to run the model:
@@ -3080,12 +3212,16 @@ def _build_interactive_execution_section(
             </div>
             {rh.build_form_number(
                 "n_parallel", "Parallel model runs", 3, min_val=1, step=1,
-                hint="How many model evaluations to run concurrently during "
-                     "the sensitivity analysis (the runs are independent). "
-                     "Works for both Docker and Apptainer. DDS calibration is "
-                     "sequential by design, so this only speeds up the "
-                     "sensitivity stage. Auto-capped to fit container memory.")}
-        </div>
+                hint="How many model evaluations run at the same time. "
+                     "Sensitivity analysis runs that many independent "
+                     "evaluations at once; DDS_PARALLEL runs that many DDS "
+                     "chains (plain DDS is sequential and uses one). With the "
+                     "Native and Apptainer runtimes each chain starts its next "
+                     "run as soon as its previous one is scored, without "
+                     "waiting for the other chains (same results as rounds). "
+                     "On an HPC node set it to the cores you want busy. "
+                     "Docker runs are auto-capped to fit container memory.")}
+        </div>{_native_cmd_html}
         <div class="form-row">
             {rh.build_form_select(
                 "clean_work_dir", "Stale evaluation folders",
@@ -3095,6 +3231,16 @@ def _build_interactive_execution_section(
                 "(interactive only). 'clean' always deletes them first - use "
                 "this on HPC / batch jobs where you can't answer a prompt. "
                 "'keep' leaves them in place. (Resume runs never clean.)")}
+            {rh.build_form_select(
+                "keep_eval_outputs", "Model output kept",
+                ["all", "best 5", "best 10", "best 25"], "all",
+                "Which evaluations keep their full model output (HDF5) when "
+                "the run ends. 'all' keeps every one. 'best N' keeps the N "
+                "best of the calibration (of each stage, in cascade mode) and "
+                "removes the others; every evaluation still keeps its "
+                "parameters, objective and station series, and the reports "
+                "use the best ones. Basins with many output reaches write "
+                "~0.2 GB per evaluation.")}
         </div>
     </div>
 
@@ -3206,6 +3352,26 @@ def _build_interactive_execution_section(
                      "HPC working dir so those libs are visible inside the .sif (the "
                      "job otherwise auto-discovers and binds them near this path).",
                 placeholder="$HPC_BASE/.../bin/summa_openwq_Release", wrap=True)}
+        </div>
+        <div class="form-row">
+            {rh.build_form_input(
+                "hpc_lisflood_dir", "LISFLOOD-openWQ clone on the HPC (LISFLOOD only)",
+                _hd("hpc_lisflood_dir", ""),
+                hint="LISFLOOD (Native runtime) only: absolute path to your clone "
+                     "of the LISFLOOD-openWQ fork on the cluster (the folder that "
+                     "holds src/), with openwq_py built in src/lisflood/openwq. "
+                     "Each evaluation replays the recording with its replay.py "
+                     "(exported as LISFLOOD_OPENWQ_REPO), and the model config "
+                     "reads the openWQ templates from it (LISFLOOD_OPENWQ_DIR). "
+                     "No model binary, .sif or LISFLOOD run is needed on the HPC.",
+                placeholder="$HPC_BASE/lisflood-openwq", wrap=True)}
+            {rh.build_form_input(
+                "hpc_replay_python", "Python with openwq_py on the HPC (LISFLOOD only)",
+                _hd("hpc_replay_python", ""),
+                hint="LISFLOOD (Native runtime) only: the Python that can import "
+                     "openwq_py and numpy, used for the replay (exported as "
+                     "OWQ_REPLAY_PY). Leave blank to use the job's own Python.",
+                placeholder="(the job's python)", wrap=True)}
         </div>
 
         <h4 style="margin:1rem 0 .3rem;font-size:.92rem;color:var(--text);">
@@ -4253,6 +4419,12 @@ def _build_cascade_card(info: Optional[Dict[str, Any]], feature_label: str = "Re
             f'<td>inherits</td><td>&ndash;</td></tr>')
     levels = info.get("levels", [])
     order = " &rarr; ".join("zones " + ", ".join(str(z) for z in lv) for lv in levels) or "none"
+    # per-species observation dates of the stations -> roles follow the window
+    import json as _json
+    _obs_dates = info.get("obs_dates_by_species") or {}
+    _roles_js = ("<script>window.__cascadeObs = "
+                 + _json.dumps(_obs_dates, separators=(",", ":")) + ";</script>"
+                 + _CASCADE_ROLES_JS) if _obs_dates else ""
     return f"""
     <div class="card" id="cascade-card">
         <h3>Sub-basin cascade calibration</h3>
@@ -4294,8 +4466,12 @@ def _build_cascade_card(info: Optional[Dict[str, Any]], feature_label: str = "Re
             Calibrate sub-basins in cascade (upstream to downstream)
         </label>
         <div id="cascade-body" style="display:none;margin-top:.8rem;">
-            <p style="font-size:.82rem;color:var(--text2);">Calibration order: {order}.
-               Stations with few observations are proposed as validation points; change the role to include them.</p>
+            <p style="font-size:.82rem;color:var(--text2);">Calibration order (zones built for the window the report opened with): {order}.
+               The role of every station follows the calibration window, the minimum number of
+               observations and the target species: a station is a target when it has at least that
+               many observations of the target species inside the window, and roles are set again
+               whenever one of these changes. You can still change a role afterwards.</p>
+            <p id="cascade-target-count" style="font-size:.82rem;font-weight:600;margin:.2rem 0 .4rem;"></p>
             <table class="ml-table"><thead><tr>
                 <th>Zone</th><th>Station {feature_label.lower()}</th><th>Obs</th><th>Record</th>
                 <th>{feature_label}es</th><th>Zone area (km&sup2;)</th><th>Drainage (km&sup2;)</th><th>Level</th><th>Role</th>
@@ -4309,6 +4485,8 @@ def _build_cascade_card(info: Optional[Dict[str, Any]], feature_label: str = "Re
                     <input class="form-input" type="number" id="cascade_stage_evals" value="" placeholder="= max evaluations"></div>
                 <div class="form-group"><label for="cascade_polish_evals">Evaluations, final joint polish (0 = none)</label>
                     <input class="form-input" type="number" id="cascade_polish_evals" value="0" min="0"></div>
+                <div class="form-group"><label for="cascade_max_level">Deepest level to calibrate (blank = all, 0 = global stage only)</label>
+                    <input class="form-input" type="number" id="cascade_max_level" value="" min="0" placeholder="all levels"></div>
                 <div class="form-group"><label for="cascade_inherit">Ungauged zone takes</label>
                     <select class="form-select" id="cascade_inherit">
                         <option value="global" selected>the global value</option>
@@ -4369,7 +4547,67 @@ def _build_cascade_card(info: Optional[Dict[str, Any]], feature_label: str = "Re
             if (typeof updateScript === 'function') updateScript(); }});
         }})();
         </script>
+        {_roles_js}
     </div>"""
+
+
+# Target / validation roles of the cascade stations, recomputed from the
+# per-species observation dates (window.__cascadeObs) whenever the calibration
+# window (hidden #calibration_period_start/end), the minimum number of
+# observations (#cascade_min_obs) or the ticked target species change, so the
+# run script's target list holds the stations a stage can actually score.
+_CASCADE_ROLES_JS = """
+<script>(function(){
+  function boot(){
+    var D = window.__cascadeObs;
+    if(!D) return;
+    var sEl=document.getElementById('calibration_period_start');
+    var eEl=document.getElementById('calibration_period_end');
+    var mEl=document.getElementById('cascade_min_obs');
+    function parseMs(v){ if(!v) return null;
+      var t=Date.parse((''+v).trim().replace(' ','T')); return isNaN(t)?null:t; }
+    function countIn(arr, a, b){
+      if(!arr || !arr.length) return 0;
+      if(a==null || b==null) return arr.length;
+      function lb(x){ var lo=0,hi=arr.length; while(lo<hi){ var m=(lo+hi)>>1;
+        if(arr[m]<x) lo=m+1; else hi=m; } return lo; }
+      return lb(b+1) - lb(a);
+    }
+    function species(){
+      var out=[];
+      Object.keys(D).forEach(function(sp){
+        var cb=document.getElementById('sp_'+sp.replace(/[^A-Za-z0-9]/g,'_'));
+        if(!cb || cb.checked) out.push(sp);
+      });
+      return out;
+    }
+    function apply(){
+      var a=parseMs(sEl?sEl.value:null), b=parseMs(eEl?eEl.value:null);
+      var m=parseInt(mEl?mEl.value:'')||20, sps=species(), nT=0;
+      document.querySelectorAll('.cascade-station-role').forEach(function(sel){
+        var r=sel.getAttribute('data-reach'), n=0;
+        sps.forEach(function(sp){ n+=countIn((D[sp]||{})[r], a, b); });
+        var role = n>=m ? 'target' : 'validation';
+        if(sel.value!==role) sel.value=role;
+        if(role==='target') nT++;
+      });
+      var c=document.getElementById('cascade-target-count');
+      if(c) c.textContent = nT+' target station(s): at least '+m+' observations of '
+        +(sps.join(', ')||'no species')+' inside the calibration window.';
+      if(typeof updateScript==='function') updateScript();
+    }
+    window.__cascadeApplyRoles = apply;
+    var last=null;
+    function poll(){
+      var key=[sEl?sEl.value:'', eEl?eEl.value:'', mEl?mEl.value:'', species().join(',')].join('|');
+      if(key!==last){ last=key; apply(); }
+    }
+    poll();
+    setInterval(poll, 500);
+  }
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',boot); else boot();
+})();</script>
+"""
 
 
 def _build_interactive_parameters_section(parameters: List[Dict]) -> str:
@@ -5472,6 +5710,9 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     // Container runtime: 'docker' or 'apptainer' (Singularity).
     var _crEl = document.getElementById('container_runtime');
     s.container_runtime = _crEl ? _crEl.value : 'docker';
+    // Native runtime (LISFLOOD replay): the model command run per evaluation.
+    var _ncEl = document.getElementById('native_command_template');
+    s.command_template = (s.container_runtime === 'native' && _ncEl) ? _ncEl.value : null;
     // Number of parallel model runs (sensitivity stage).
     var _npEl = document.getElementById('n_parallel');
     s.n_parallel = _npEl ? (parseInt(_npEl.value) || 1) : 1;
@@ -5479,6 +5720,9 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     // Stale-folder handling: 'prompt' | 'clean' | 'keep'.
     var _cwdEl = document.getElementById('clean_work_dir');
     s.clean_work_dir_mode = _cwdEl ? _cwdEl.value : 'prompt';
+    // Model output kept after the run: 'all' | 'best N'.
+    var _keoEl = document.getElementById('keep_eval_outputs');
+    s.keep_eval_outputs = _keoEl ? _keoEl.value : 'all';
     // openWQ debug-mode override (default OFF — diagnostics are a drag here).
     var _rmdEl = document.getElementById('run_mode_debug');
     s.run_mode_debug = _rmdEl ? !!_rmdEl.checked : false;
@@ -5518,6 +5762,8 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     s.submit_mode = _smEl ? _smEl.value : 'single';
     var _sibEl = document.getElementById('sibling_sbatches');
     s.sibling_sbatches = _sibEl ? _sibEl.value : '';
+    var _srEl = document.getElementById('sibling_runs');
+    s.sibling_runs = _srEl ? _srEl.value : '';
     // SLURM directives -> auto-filled sbatch (Execution tab). All optional;
     // guarded so older/customised reports without these fields still work.
     function _gv(id, dflt) {
@@ -5539,6 +5785,8 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     s.sif_hpc = _gv('sif_hpc', '$HPC_BASE/openwq.sif');
     s.hpc_openwq_dir = _gv('hpc_openwq_dir', '');
     s.hpc_exe = _gv('hpc_exe', '');
+    s.hpc_lisflood_dir = _gv('hpc_lisflood_dir', '');
+    s.hpc_replay_python = _gv('hpc_replay_python', '');
     s.fetch_dest = _gv('fetch_dest', '');   // local folder to save the fetched results report (step 4, HPC)
     s.slurm_jobid = _gv('slurm_jobid', '');  // SLURM job id (user types it from the sacct job list) for the .out snippet
 
@@ -5725,6 +5973,9 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
         polish_evaluations: _num('cascade_polish_evals', 0),
         inherit: ((document.getElementById('cascade_inherit') || {}).value) || 'global',
         load_shape_start: ((document.getElementById('cascade_load_start') || {}).value) || 'observed'};
+      // Deepest level (blank = all levels: key left out, so existing scripts are unchanged)
+      var _ml = _num('cascade_max_level', NaN);
+      if (!isNaN(_ml) && _ml >= 0) s.cascade.max_level = _ml;
     }
 
     return s;
@@ -5787,7 +6038,12 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     lines.push('# Container runtime selected in the setup report:');
     lines.push('#   "docker"    — local Docker (docker compose up -d first)');
     lines.push('#   "apptainer" — Singularity/Apptainer (set the SIF + bind paths below)');
+    lines.push('#   "native"    — on this machine, no container (LISFLOOD: replay of the');
+    lines.push('#                 recorded LISFLOOD fluxes through openWQ\'s Python bridge)');
     lines.push('container_runtime = ' + pyRepr(s.container_runtime || 'docker'));
+    lines.push('# Model command of the native runtime ({eval_dir} / {master_json} filled');
+    lines.push('# per evaluation); None for docker / apptainer.');
+    lines.push('command_template = ' + pyRepr(s.command_template || null));
     lines.push('');
     lines.push('# Number of model evaluations to run concurrently (independent');
     lines.push('# runs; works for Docker and Apptainer). Used by: the sensitivity');
@@ -5806,6 +6062,13 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
                  : (_cwdMode === 'keep') ? 'False' : 'None';
     lines.push('clean_work_dir = ' + _cwdRepr);
     lines.push('');
+    lines.push('# Model output kept when the run ends: "all", or the number of best');
+    lines.push('# evaluations (of each stage, in cascade mode) whose HDF5 output is');
+    lines.push('# kept. Every evaluation keeps its parameters, objective and station');
+    lines.push('# series.');
+    var _keoN = String(s.keep_eval_outputs || 'all').match(/\d+/);
+    lines.push('keep_eval_outputs = ' + (_keoN ? _keoN[0] : '"all"'));
+    lines.push('');
     lines.push('# openWQ debug-mode override for calibration. The model config may');
     lines.push('# set run_mode_debug=True (useful when configuring), but it makes');
     lines.push('# openWQ write 5 extra diagnostic HDF5 files per species/compartment');
@@ -5822,8 +6085,16 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     if (s.use_calibration_period && s.calibration_period_start && s.calibration_period_end) {
       lines.push('calibration_period = (' + pyRepr(s.calibration_period_start) +
                  ', ' + pyRepr(s.calibration_period_end) + ')');
-      lines.push('validation_period = (' + pyRepr(s.validation_period_start) +
-                 ', ' + pyRepr(s.validation_period_end) + ')');
+      // an empty validation window (the split at the end of the model period)
+      // means no validation: None, so no validation re-run is attempted
+      var _vS = Date.parse(String(s.validation_period_start || '').replace(' ', 'T'));
+      var _vE = Date.parse(String(s.validation_period_end || '').replace(' ', 'T'));
+      if (s.validation_period_start && s.validation_period_end && !isNaN(_vS) && !isNaN(_vE) && _vE > _vS) {
+        lines.push('validation_period = (' + pyRepr(s.validation_period_start) +
+                   ', ' + pyRepr(s.validation_period_end) + ')');
+      } else {
+        lines.push('validation_period = None   # empty validation window (split at the end of the model period)');
+      }
     } else {
       lines.push('calibration_period = None');
       lines.push('validation_period = None');
@@ -6086,6 +6357,7 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     lines.push('        sensitivity_threshold=sensitivity_threshold,');
     lines.push('        resume=args.resume,');
     lines.push('        clean_work_dir=clean_work_dir,');
+    lines.push('        keep_eval_outputs=keep_eval_outputs,');
     lines.push('        # Force openWQ debug mode off (default) so evals skip the');
     lines.push('        # 5 diagnostic HDF5 files per species/compartment.');
     lines.push('        run_mode_debug=run_mode_debug,');
@@ -6104,6 +6376,7 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     // Runtime chosen in the setup report (docker / apptainer), overriding
     // whatever the model config defaulted to.
     lines.push('        container_runtime=container_runtime,');
+    lines.push('        command_template=command_template,');
     lines.push('        docker_container_name=container_config.get("docker_container_name", "docker_openwq"),');
     lines.push('        docker_compose_path=container_config.get("docker_compose_path", ""),');
     lines.push('        # On HPC the sbatch exports OWQ_EXEC_PATH (the binary you');
@@ -6337,9 +6610,12 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
   // into the hidden #container_runtime input, flips the active button, and sets
   // the stale-folder default (docker -> prompt, apptainer -> clean).
   window.setRuntime = function(val) {
-    if (val !== 'docker' && val !== 'apptainer') val = 'docker';
+    if (val !== 'docker' && val !== 'apptainer'
+        && !(val === 'native' && document.getElementById('native_command_template'))) val = 'docker';
     var hid = document.getElementById('container_runtime');
     if (hid) hid.value = val;
+    var ncr = document.getElementById('nativeCommandRow');
+    if (ncr) ncr.style.display = (val === 'native') ? '' : 'none';
     document.querySelectorAll('#runtimeToggle .rt-btn').forEach(function(b) {
       var on = (b.getAttribute('data-rt') === val);
       b.classList.toggle('rt-active', on);
@@ -6621,6 +6897,21 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     L.push('  done');
     L.push('fi');
     L.push('');
+    var _native = (s.container_runtime === 'native');
+    if (_native) {
+      // LISFLOOD-openWQ (runtime "native"): every evaluation replays the
+      // recorded LISFLOOD fluxes through openwq_py; no binary, no .sif.
+      var _lfDir = (s.hpc_lisflood_dir || '').replace(/\/+$/, '');
+      L.push('# LISFLOOD-openWQ fork cloned on the HPC, with openwq_py built in');
+      L.push('# src/lisflood/openwq (the replay runs from there; the model config reads');
+      L.push('# the openWQ templates from LISFLOOD_OPENWQ_DIR).');
+      L.push('export LISFLOOD_OPENWQ_REPO="' + (_lfDir || '/path/to/lisflood-openwq') + '"'
+             + (_lfDir ? '' : '   # <-- EDIT: your clone of the fork'));
+      L.push('export LISFLOOD_OPENWQ_DIR="$LISFLOOD_OPENWQ_REPO/src/lisflood/openwq"');
+      L.push('# one thread per replay: the parallel runs are the parallelism');
+      L.push('export OMP_NUM_THREADS=1');
+      L.push('');
+    } else {
     L.push('# Model binary you compiled ON the HPC (the .sif is dependency-only).');
     var _exe = (s.hpc_exe || '').trim();
     if (_exe)
@@ -6662,6 +6953,7 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     L.push('  export APPTAINERENV_LD_LIBRARY_PATH="$LD_LIBRARY_PATH"');
     L.push('fi');
     L.push('');
+    }
     L.push('RUN="$HPC_BASE' + runLocal + '"');
     L.push('if [ ! -f "$RUN" ]; then');
     L.push('  echo "ERROR: calibration script not found at: $RUN" >&2');
@@ -6683,7 +6975,45 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     L.push('  echo "       (If you activate your own env in the Modules-to-load line, install the deps there.)" >&2');
     L.push('  exit 1');
     L.push('fi');
-    L.push('"$PY" "$(basename "$RUN")" --clean');
+    if (_native) {
+      L.push('# Python of the replay (must import openwq_py + numpy); default = this job\'s');
+      var _rpy = (s.hpc_replay_python || '').trim();
+      L.push('export OWQ_REPLAY_PY="' + (_rpy || '${OWQ_REPLAY_PY:-$PY}') + '"');
+      L.push('if ! PYTHONPATH="$LISFLOOD_OPENWQ_DIR${PYTHONPATH:+:$PYTHONPATH}" "$OWQ_REPLAY_PY" -c "import numpy, openwq_py" 2>/dev/null; then');
+      L.push('  echo "ERROR: $OWQ_REPLAY_PY cannot import openwq_py from $LISFLOOD_OPENWQ_DIR." >&2');
+      L.push('  echo "       Build it there (cmake -DHOST_MODEL_TARGET=python_openwq ...) with this Python," >&2');
+      L.push('  echo "       or set \'Python with openwq_py on the HPC\' in the setup report." >&2');
+      L.push('  exit 1');
+      L.push('fi');
+    }
+    L.push('# First submission runs fresh (--clean).  To continue after the wall-time');
+    L.push('# limit, resubmit the same file with OWQ_RUN_MODE=--resume, e.g.:');
+    L.push('#   sbatch --export=ALL,HPC_BASE="$HPC_BASE",OWQ_RUN_MODE=--resume ' + name);
+    L.push('RUN_MODE="${OWQ_RUN_MODE:---clean}"');
+    var _pack = (s.submit_mode === 'pack')
+      ? (s.sibling_runs || '').split(/\r?\n/).map(function(x){ return x.trim(); })
+          .filter(function(x){ return x; })
+      : [];
+    if (_pack.length) {
+      L.push('# PACK: this calibration and the ones below run side by side on this node.');
+      L.push('# Each uses the "Parallel model runs" of its own run script; its log is');
+      L.push('# calibration_run.log next to that run script.');
+      L.push('pids=()');
+      L.push('launch() {   # $1 = run script on the HPC');
+      L.push('  if [ ! -f "$1" ]; then echo "SKIP (not on the HPC - deploy it with steps 3.3+3.4 of its own report): $1" >&2; return; fi');
+      L.push('  ( cd "$(dirname "$1")" && "$PY" "$(basename "$1")" $RUN_MODE ) > "$(dirname "$1")/calibration_run.log" 2>&1 &');
+      L.push('  pids+=($!); echo "started $1 (pid $!)"');
+      L.push('}');
+      L.push('launch "$RUN"');
+      _pack.forEach(function(p){
+        var r = _toHpcRel(p);
+        L.push('launch "' + ((r.charAt(0) === '/') ? r : ('$HPC_BASE/' + r)) + '"');
+      });
+      L.push('rc=0; for p in "${pids[@]}"; do wait "$p" || rc=1; done');
+      L.push('exit $rc');
+    } else {
+      L.push('"$PY" "$(basename "$RUN")" $RUN_MODE');
+    }
     L.push('');
     return L.join('\n');
   }
@@ -6756,6 +7086,9 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     for (i = 0; i < els.length; i++) els[i].style.display = agg ? 'none' : '';
     var box = document.getElementById('submitAllBox');
     if (box) box.style.display = agg ? 'block' : 'none';
+    var pbox = document.getElementById('packBox');
+    if (pbox) pbox.style.display = (s.submit_mode === 'pack') ? 'block' : 'none';
+    if (typeof updateSbatch === 'function') updateSbatch(s);   // the pack lines live in the .sbatch
     // Step 3.5 (Run-on-HPC) adapts to the mode: single job vs submit-all loop.
     var sumEl = document.getElementById('hpcSubmitSummary');
     if (sumEl) sumEl.textContent = agg
@@ -6907,7 +7240,15 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
       // Build artefacts that sometimes sit in input trees.
       "  --exclude '*.o' \\",
       "  --exclude '*.mod' \\",
+      // cascade stage folders of an earlier run (a run on the HPC re-creates them)
+      "  --exclude '0_*_calibration/stage_*' \\",
     ];
+    if (HPC && HPC.hostmodel === 'lisflood') {
+      // LISFLOOD: the calibration replays lisflood/openwq_record only; LISFLOOD's own
+      // map outputs and the observation sources' download cache are not needed.
+      FILT.push("  --exclude 'lisflood/out' \\");
+      FILT.push("  --exclude 'obs_cache' \\");
+    }
     // Keep this run's host-model dirs (e.g. 0_SUMMA_OPENWQ + its calibration dir);
     // drop sibling setups for OTHER host models (e.g. 0_MIZUROUTE_OPENWQ).
     ((HPC && HPC.keep_dirs) || []).forEach(function(d){
@@ -6999,29 +7340,60 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
       L.push('fi');
       L.push('owq_sh <<\'EOF\'');
       L.push('set -eo pipefail');   // NOT -u: conda/geotiff activation scripts reference unbound vars (e.g. GEOTIFF_CSV)
+      var _nat = (s.container_runtime === 'native');
+      var _xmlLoc = (_nat && HPC.lisflood_xml) ? HPC.lisflood_xml : '';
+      var _files = '"$RUN" "$MC"' + (_xmlLoc ? ' "$XML"' : '');
       L.push('ROOT="' + (HPC.common_root || '') + '"');
       L.push('RUN="$HPC_BASE' + _owqRelToRoot(HPC.run_local || '') + '"');
       L.push('MC="$HPC_BASE' + _owqRelToRoot(HPC.mc_path || '') + '"');
-      L.push('# Fail loud if either file is missing (copy step not run, or a filename-');
+      if (_xmlLoc) {
+        L.push('# LISFLOOD settings XML: the calibration reads its OpenWQRecordDir (zone');
+        L.push('# topology) and StepStart/StepEnd (model period).');
+        L.push('XML="$HPC_BASE' + _owqRelToRoot(_xmlLoc) + '"');
+      }
+      L.push('# Fail loud if a file is missing (copy step not run, or a filename-');
       L.push('# CASE mismatch: Linux is case-sensitive, macOS is not).  Checking BEFORE');
       L.push('# sed keeps the edit atomic - a partial run would re-point some files and');
       L.push('# then wrongly report "Already re-pointed" on the next attempt.');
-      L.push('for _f in "$RUN" "$MC"; do');
+      L.push('for _f in ' + _files + '; do');
       L.push('  [ -f "$_f" ] || { echo "ERROR: not found on the HPC: $_f"; echo "       Run the copy step (3.3) first; if the file exists under a different name, check the filename CASE matches your local file exactly."; exit 1; }');
       L.push('done');
       var _bindVal = (HPC && HPC.container_prefix) ? ('$HPC_BASE:' + HPC.container_prefix) : '$HPC_BASE';
       L.push('# Idempotent + self-healing: re-point only while local $ROOT paths remain,');
       L.push('# so re-copying fresh inputs later just re-points them again (no stale flag).');
-      L.push('if grep -qF "$ROOT" "$RUN" "$MC"; then');
+      L.push('if grep -qF "$ROOT" ' + _files + '; then');
       L.push('  # Re-point every baked-in local root ($ROOT) to its clean $HPC_BASE copy.');
-      L.push('  sed -i "s#$ROOT#$HPC_BASE#g" "$RUN" "$MC"');
-      L.push('  sed -i "s#^apptainer_sif_path = .*#apptainer_sif_path = \\"$SIF_HPC\\"#" "$RUN"');
-      L.push('  sed -i "s#^apptainer_bind_path = .*#apptainer_bind_path = \\"' + _bindVal + '\\"#" "$RUN"');
-      L.push('  sed -i "s#^container_runtime = .*#container_runtime = \\"apptainer\\"#" "$RUN"');
+      L.push('  sed -i "s#$ROOT#$HPC_BASE#g" ' + _files);
+      if (!_nat) {
+        L.push('  sed -i "s#^apptainer_sif_path = .*#apptainer_sif_path = \\"$SIF_HPC\\"#" "$RUN"');
+        L.push('  sed -i "s#^apptainer_bind_path = .*#apptainer_bind_path = \\"' + _bindVal + '\\"#" "$RUN"');
+        L.push('  sed -i "s#^container_runtime = .*#container_runtime = \\"apptainer\\"#" "$RUN"');
+      }
       L.push('  echo "Re-pointed absolute paths to $HPC_BASE."');
       L.push('else');
       L.push('  echo "Already re-pointed - no $ROOT paths remain."');
       L.push('fi');
+      if (_nat) {
+        // the replay command's local Python + fork clone -> the variables the
+        // .sbatch exports (OWQ_REPLAY_PY, LISFLOOD_OPENWQ_REPO); bash expands
+        // them when each evaluation runs the command
+        var _cm = String(s.command_template || '')
+          .match(/&&\s*(\S+)\s+(\S*?)\/src\/lisflood\/openwq\/replay\.py/);
+        if (_cm) {
+          L.push('# Replay command: local Python + fork clone -> the job\'s OWQ_REPLAY_PY /');
+          L.push('# LISFLOOD_OPENWQ_REPO (set in the .sbatch from the HPC fields).');
+          L.push('LOCAL_PY="' + _cm[1] + '"');
+          L.push('LOCAL_LF="' + _cm[2] + '"');
+          L.push('if grep -qF "$LOCAL_LF/src/lisflood/openwq/replay.py" "$RUN"; then');
+          L.push('  # (unquoted: the command sits inside a Python string; HPC paths have no spaces)');
+          L.push('  sed -i "/^command_template = /s#&& $LOCAL_PY #\\&\\& \\$OWQ_REPLAY_PY #" "$RUN"');
+          L.push('  sed -i "/^command_template = /s#$LOCAL_LF/src/lisflood/openwq/replay.py#\\$LISFLOOD_OPENWQ_REPO/src/lisflood/openwq/replay.py#" "$RUN"');
+          L.push('  echo "Replay command now uses \\$OWQ_REPLAY_PY and \\$LISFLOOD_OPENWQ_REPO."');
+          L.push('fi');
+        } else {
+          L.push('# NOTE: could not read the replay command - check command_template in "$RUN".');
+        }
+      }
       L.push('# Point the model config at the SHIPPED config_support_lib (step 3.3 copied it to');
       L.push('# $HPC_BASE/_owq_calib_code), so Gen_Input_Driver + the BGC/SI templates match');
       L.push('# the configs regardless of any cloned openWQ.  This ONE rewrite covers BOTH the');

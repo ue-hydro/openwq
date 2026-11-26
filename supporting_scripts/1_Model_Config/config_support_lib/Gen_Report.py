@@ -584,7 +584,7 @@ def _read_hdf5_outputs(output_dir, compartments_and_cells, chemical_species, uni
         return {}
 
     # Metadata keys to skip when collecting timestamp datasets
-    _META_KEYS = {'reachID', 'hruId', 'xyz_elements', 'xyz_elements_size',
+    _META_KEYS = {'reachID', 'hruId', 'cell', 'xyz_elements', 'xyz_elements_size',
                   'mapping_key', 'coordinates', 'timestamps', 'data', 'concentration'}
 
     compartments = list(compartments_and_cells.keys())
@@ -629,6 +629,10 @@ def _read_hdf5_outputs(output_dir, compartments_and_cells, chemical_species, uni
                             ids_raw = f['hruId'][:]
                             ids = [x.decode() if isinstance(x, bytes) else str(x) for x in ids_raw]
                             col_names = [f"hru_{hid}" for hid in ids]
+                        elif 'cell' in f:   # LISFLOOD (openwq_py bridge) cell ids
+                            ids_raw = f['cell'][:]
+                            ids = [x.decode() if isinstance(x, bytes) else str(x) for x in ids_raw]
+                            col_names = [f"cell_{cid}" for cid in ids]
                         else:
                             col_names = None
 
@@ -3181,6 +3185,17 @@ analyses (<code>supporting_scripts/4_Scenarios/scenario_config_template.py</code
             _basin_mapping_key = _detect_shp_mapping_key(
                 basin_shapefile, _basin_candidates, 'HRU_ID',
                 'Basin')
+        elif hostmodel.lower() == 'lisflood':
+            # LISFLOOD (openwq_py bridge): openWQ's cell id is the LISFLOOD cell
+            # index (mask order), written to every HDF5 output as the "cell"
+            # dataset; the river network and the land units carry it as "cell"
+            _h5_mapping_key = 'cell'
+            _shp_key = _detect_shp_mapping_key(
+                river_network_shapefile, ['cell'], 'cell',
+                'River network',
+                explicit_override=river_network_mapping_key)
+            _basin_mapping_key = _detect_shp_mapping_key(
+                basin_shapefile, ['cell'], 'cell', 'Basin')
         else:
             _h5_mapping_key = 'reachID'
             _rn_candidates = ['reachID', 'REACHID', 'reach_id', 'ReachID',
