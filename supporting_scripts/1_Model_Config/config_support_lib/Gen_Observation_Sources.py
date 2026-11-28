@@ -177,6 +177,23 @@ OBSERVATION_SOURCES: Dict[str, dict] = {
         "url": "https://zenodo.org/records/14230628/files/GFQA_v2.zip?download=1",
         "cache": "gemstat_GFQA_v2.zip",
     },
+    "eccc": {
+        "name": "ECCC — National Long-term Water Quality Monitoring (Canada)",
+        "description": ("Environment and Climate Change Canada long-term river "
+                        "network (2000-present): nutrients incl. ammonia and "
+                        "nitrate reported AS N, dissolved oxygen, major ions, pH, "
+                        "metals. Open data; split per drainage basin with site "
+                        "coordinates in a national sites file. Denser and more "
+                        "current over Canada than the (frozen ~2020) GRQA/GEMStat "
+                        "aggregates, and nitrogen needs no mass-weight conversion."),
+        "coverage": "Canada",
+        "variables": ["nutrients", "oxygen", "ions", "metals"],
+        "access": "auto",
+        # distinct live source: GRQA's CESI aggregate partly overlaps it, but we
+        # keep it first-class and rely on row-level dedup, not source suppression.
+        "overlaps": [],
+        "adapter": "eccc",
+    },
     # ── gated: online but behind a Terms/registration wall → manual download ──
     "gemstat_full": {
         "name": "GEMStat — full global database (gated)",
@@ -997,10 +1014,191 @@ def _adapter_waterbase(key, ctx) -> pd.DataFrame:
     return _finalize(out, "Waterbase")
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  ECCC — Environment & Climate Change Canada National Long-term WQ network.
+#  Open data, but the catalogue serves files through a small API and splits them
+#  per drainage basin, with station coordinates in a separate national sites
+#  file. The adapter: (1) pulls the national sites file for coords + each site's
+#  basin folder, (2) clips sites to the search bbox, (3) downloads only the basin
+#  data file(s) the in-box sites belong to (auto-discovered — no hard-coded
+#  basin list), (4) maps the stable VMV measurement codes to model/BGC species.
+#  Nitrogen is reported AS N, so no mass-weight conversion is needed.
+# ─────────────────────────────────────────────────────────────────────────────
+ECCC_HOST = "https://data-donnees.az.ec.gc.ca"
+# NOTE: the /api/file and /api/path_contents endpoints take the path WITHOUT the
+# human-facing "/data" prefix (the catalogue URL has it; the API does not).
+ECCC_BASE = ("/substances/monitor/"
+             "national-long-term-water-quality-monitoring-data")
+
+# Map by the (stable) VARIABLE name text, NOT the VMV code: the same analyte
+# carries different VMV codes across basins/methods (nitrate is 1115 at Peace but
+# 7315/8266 at Yukon), while the analyte name is consistent. Nitrogen is already
+# reported AS N (no mass-weight conversion); we keep nitrate as-N forms only and
+# skip ion-basis "TOTAL NITRATE" and the ambiguous "DISSOLVED NITRITE/NITRATE".
+def _eccc_species(variable) -> Optional[str]:
+    v = " ".join(str(variable).upper().split())
+    if "AMMONIA" in v and "UN-IONIZED" not in v and "UNIONIZED" not in v:
+        return "NH4-N"                              # AMMONIA DISSOLVED/TOTAL (as N)
+    if ("DISSOLVED NITROGEN NITRATE" in v           # as N (all basins)
+            or "NITRATE AND NITRITE (AS N)" in v     # NOx as N ≈ nitrate
+            or "NITRATE AS N" in v):
+        return "NO3-N"
+    if v == "OXYGEN DISSOLVED":                     # not "% SATURATION"
+        return "DO"
+    if v.startswith("CALCIUM"):                     # dissolved / total / extractable
+        return "Ca"
+    if "SULPHATE" in v or "SULFATE" in v:
+        return "SO4"
+    if v == "PH":
+        return "pH"
+    return None
+
+
+def _eccc_api_file(path: str) -> str:
+    from urllib.parse import quote
+    return f"{ECCC_HOST}/api/file?path={quote(path, safe='')}"
+
+
+def _eccc_list(path: str):
+    """List a catalogue folder via the path_contents API; [] on failure."""
+    import json as _json
+    from urllib.parse import quote
+    url = f"{ECCC_HOST}/api/path_contents?path={quote(path, safe='')}"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": _BROWSER_UA})
+        with urllib.request.urlopen(req, timeout=120) as r:  # noqa: S310
+            return _json.load(r).get("path_contents", [])
+    except Exception as exc:
+        print(f"  WARNING: ECCC listing failed for {path} ({exc}).")
+        return []
+
+
+# ── ECCC QA: unit normalization (-> mg/L) + physical-range screen ───────────
+# ECCC raw files occasionally carry mislabeled units (e.g. a block of SO4 rows
+# tagged NG/L — nanogram/L sulfate is ~1e6x off) and the odd analytical spike.
+# Normalize concentrations to mg/L by the reported unit, then drop rows outside
+# a generous per-species physical range. pH is dimensionless (0–14 sanity only).
+_ECCC_UNIT_SCALE = {"MG/L": 1.0, "PPM": 1.0, "UG/L": 1e-3, "µG/L": 1e-3,
+                    "PPB": 1e-3, "NG/L": 1e-6, "G/L": 1e3}
+_ECCC_RANGE = {"NH4-N": (1e-5, 2.0), "NO3-N": (1e-5, 50.0), "DO": (0.0, 20.0),
+               "Ca": (1e-4, 1000.0), "SO4": (1e-4, 1000.0)}
+
+
+def _eccc_qa(df: pd.DataFrame) -> pd.DataFrame:
+    """Unit-normalize ECCC concentrations to mg/L and drop physically
+    implausible rows (mislabeled units / out-of-range spikes). ECCC-only."""
+    if df is None or len(df) == 0:
+        return df
+    d = df.copy()
+    d["value"] = pd.to_numeric(d["value"], errors="coerce")
+    is_ph = d["parameter"] == "pH"
+    u = d["units"].astype(str).str.upper().str.replace(" ", "", regex=False)
+    scale = u.map(_ECCC_UNIT_SCALE).where(lambda s: s.notna(), 1.0)  # unknown -> mg/L
+    conc = ~is_ph
+    d.loc[conc, "value"] = d.loc[conc, "value"] * scale[conc]
+    d.loc[conc, "units"] = "mg/L"
+    before = len(d)
+    keep = pd.Series(True, index=d.index)
+    keep &= ~(is_ph & ~d["value"].between(0, 14))
+    for sp, (lo, hi) in _ECCC_RANGE.items():
+        m = d["parameter"] == sp
+        keep &= ~(m & ~d["value"].between(lo, hi))
+    d = d[keep & d["value"].notna()]
+    if before - len(d):
+        print(f"  ECCC QA: dropped {before - len(d)} rows (bad units / out-of-range).")
+    return d
+
+
+def _adapter_eccc(key, ctx) -> pd.DataFrame:
+    """ECCC national long-term WQ: national sites file for coords + per-basin
+    data files (auto-discovered), joined and mapped by VMV code."""
+    import re as _re
+    cache = Path(ctx["cache_dir"])
+    sites_csv = _download_cached(
+        _eccc_api_file(ECCC_BASE + "/Water-Qual-Eau-Sites-National.csv"),
+        cache / "eccc_sites_national.csv")
+    if sites_csv is None:
+        ctx["_status"] = "download_failed"
+        return _empty_harmonized()
+    try:
+        st = pd.read_csv(sites_csv, encoding="utf-8-sig", low_memory=False)
+    except Exception as exc:
+        print(f"  WARNING: ECCC sites file unreadable ({exc}).")
+        ctx["_status"] = "download_failed"
+        return _empty_harmonized()
+
+    st["_lat"] = pd.to_numeric(st.get("LATITUDE"), errors="coerce")
+    st["_lon"] = pd.to_numeric(st.get("LONGITUDE"), errors="coerce")
+    st = st.dropna(subset=["_lat", "_lon"])
+    inbox = _clip_bbox(st, "_lat", "_lon", ctx["bbox"])
+    if len(inbox) == 0:
+        print("  ECCC: no sites in the search area.")
+        return _empty_harmonized()
+
+    def _folder(u):
+        m = _re.search(r"national-long-term-water-quality-monitoring-data/"
+                       r"([^/?#]+)", str(u))
+        return m.group(1) if m else None
+
+    inbox = inbox.copy()
+    inbox["_sid"] = inbox["SITE_NO"].astype(str)
+    inbox["_folder"] = inbox.get("OPEN_DATA_URL", "").map(_folder)
+    coords = inbox.set_index("_sid")[["_lat", "_lon"]]
+    want = set(inbox["_sid"])
+    folders = sorted({f for f in inbox["_folder"].dropna().unique() if f})
+    if not folders:
+        print("  ECCC: in-area sites carry no basin link; skipping.")
+        return _empty_harmonized()
+
+    frames = []
+    for folder in folders:
+        listing = _eccc_list(ECCC_BASE + "/" + folder)
+        dataname = next((x.get("name") for x in listing
+                         if str(x.get("name", "")).startswith("Water-Qual-Eau-")
+                         and str(x.get("name", "")).endswith("present.csv")), None)
+        if not dataname:
+            continue
+        dpath = _download_cached(
+            _eccc_api_file(ECCC_BASE + "/" + folder + "/" + dataname),
+            cache / f"eccc_{folder[:28]}.csv")
+        if dpath is None:
+            continue
+        try:
+            d = pd.read_csv(dpath, encoding="utf-8-sig", low_memory=False)
+        except Exception as exc:
+            print(f"  WARNING: ECCC data file {dataname} unreadable ({exc}).")
+            continue
+        d["_sid"] = d["SITE_NO"].astype(str)
+        d = d[d["_sid"].isin(want)]
+        if len(d) == 0:
+            continue
+        d["parameter"] = d["VARIABLE"].map(_eccc_species)
+        d = d.dropna(subset=["parameter"])
+        if len(d) == 0:
+            continue
+        d = d.join(coords, on="_sid")
+        unit_col = next((c for c in d.columns if c.upper().startswith("UNIT")), None)
+        dt = _split_datetime(d["DATE_TIME_HEURE"])
+        out = pd.DataFrame({
+            "station_id": d["_sid"],
+            "lat": d["_lat"], "lon": d["_lon"],
+            "parameter": d["parameter"],
+            "value": pd.to_numeric(d["VALUE_VALEUR"], errors="coerce"),
+            "units": d[unit_col] if unit_col else "",
+        })
+        out = pd.concat([out.reset_index(drop=True), dt.reset_index(drop=True)], axis=1)
+        frames.append(out)
+    if not frames:
+        print("  ECCC: no target species at in-area sites.")
+        return _empty_harmonized()
+    return _finalize(_eccc_qa(pd.concat(frames, ignore_index=True)), "ECCC")
+
+
 _ADAPTERS = {
     "grqa": _adapter_grqa, "wqp": _adapter_wqp, "gemstat": _adapter_gemstat,
     "camels": _adapter_camels, "waterbase": _adapter_waterbase,
     "bulk": _adapter_bulk, "manual": _adapter_manual,
+    "eccc": _adapter_eccc,
 }
 
 

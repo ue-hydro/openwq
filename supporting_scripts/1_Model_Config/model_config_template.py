@@ -834,6 +834,11 @@ river_network_mapping_key = None
 #                 ions; gauge lat/lon resolved from the USGS site svc.[overlaps WQP]
 #   "gemstat"     GEMStat open (CC-BY) subset — GLOBAL nutrients/ions/oxygen/carbon.
 #                                                                     [inside GRQA]
+#   "eccc"        ECCC National Long-term WQ network — CANADA, auto-download. Nutrients
+#                 incl. ammonia and nitrate AS N, dissolved oxygen, major ions, pH,
+#                 metals; 2000-present, per-basin (auto-discovered), coords from the
+#                 national sites file. Current + denser over Canada than the frozen
+#                 GRQA/GEMStat aggregates, and N needs no mass-weight conversion.
 #   "gloria"      GLORIA — GLOBAL optical (remote-sensing): chlorophyll-a, TSS,
 #                 CDOM, Secchi depth.
 #   "aquasat"     AquaSat — US remote-sensing matchups: TSS, chl-a, DOC, CDOM,
