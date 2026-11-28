@@ -405,6 +405,8 @@ class ModelRunner:
                 success, error = self._run_docker(eval_dir, master_json_path)
             elif self.runtime == "apptainer":
                 success, error = self._run_apptainer(eval_dir, master_json_path)
+            elif self.runtime == "native":
+                success, error = self._run_native(eval_dir, master_json_path)
             else:
                 return False, 0.0, f"Unknown runtime: {self.runtime}"
         except Exception as e:
@@ -749,6 +751,54 @@ class ModelRunner:
             except Exception as _e:
                 logger.warning(f"{eval_dir.name}: could not stop the timed-out model "
                                f"in the container ({_e})")
+            return False, f"Timeout after {self.timeout_seconds} seconds"
+        except Exception as e:
+            return False, str(e)
+
+    def _run_native(self,
+                    eval_dir: Path,
+                    master_json_path: str) -> Tuple[bool, str]:
+        """Run the model on THIS machine, no container (runtime "native").
+
+        Used by hosts driven through openWQ's Python bridge (hostmodel
+        "lisflood": the evaluation replays the recorded LISFLOOD fluxes with
+        openwq_py). ``command_template`` is required; placeholders as for
+        Docker ({eval_dir}, {master_json}, {exec_path}, {file_manager},
+        {args}), all host paths."""
+        if not self.command_template:
+            return False, ("runtime 'native' needs command_template (e.g. the "
+                           "replay command of a LISFLOOD recording)")
+        eval_dir_abs = str(Path(eval_dir).resolve())
+        master_json = f"{eval_dir_abs}/openWQ_master.json"
+        shell_cmd = self.command_template.format(
+            eval_dir=eval_dir_abs,
+            exec_path=self.executable_full_path or "",
+            master_json=master_json,
+            file_manager=self.file_manager_path or "",
+            mizuroute_config="",
+            args=self.executable_args or "")
+        self._trim_eval_ss_to_window(eval_dir)
+        # environment set inside the command (thread-safe for parallel evals)
+        shell_cmd = (f"export master_json='{master_json}' HDF5_USE_FILE_LOCKING=FALSE "
+                     f"OMP_NUM_THREADS=${{OMP_NUM_THREADS:-1}}; {shell_cmd}")
+        cmd = ["/bin/bash", "-c", shell_cmd]
+        try:
+            result = self._run_model_subprocess(cmd, eval_dir)
+            with open(Path(eval_dir) / "model_output.log", "w") as f:
+                f.write("=== COMMAND ===\n" + shell_cmd + "\n")
+                f.write("=== STDOUT ===\n" + (result.stdout or ""))
+                f.write("\n=== STDERR ===\n" + (result.stderr or ""))
+            if result.returncode != 0:
+                oom = self._oom_message(result.returncode, result.stderr)
+                if oom:
+                    return False, oom
+                return False, (f"Exit code {result.returncode}: "
+                               f"{((result.stderr or '') + (result.stdout or '')).strip()[-900:] or '(no output captured)'}")
+            if not list((Path(eval_dir) / "openwq_out" / "HDF5").glob("*.h5")):
+                return False, "No HDF5 output files generated"
+            return True, ""
+        except subprocess.TimeoutExpired as e:
+            self._dump_partial_log(eval_dir, e)
             return False, f"Timeout after {self.timeout_seconds} seconds"
         except Exception as e:
             return False, str(e)

@@ -78,8 +78,9 @@ class ReachMapper:
             else -> ``"reachID"``.
         """
         if mapping_key is None:
-            mapping_key = ("hruId" if (hostmodel or "").lower() == "summa"
-                           else "reachID")
+            _h = (hostmodel or "").lower()
+            mapping_key = ("hruId" if _h == "summa"
+                           else "cell" if _h == "lisflood" else "reachID")
         self.mapping_key = mapping_key
         self.hostmodel = (hostmodel or "mizuroute").lower()
         self.preferred_compartment = preferred_compartment
@@ -255,7 +256,18 @@ class ReachMapper:
             (ix, iy, iz) tuple, or None if not found
         """
         reach_id = str(reach_id)
-        return self.reach_to_xyz.get(reach_id)
+        xyz = self.reach_to_xyz.get(reach_id)
+        if xyz is None and self.hostmodel == "lisflood":
+            # openwq_py bridge default: cell id "<k>" is cell index k of every
+            # (1-D) LISFLOOD compartment -> one-based (k+1, 1, 1), like xyz_elements.
+            # Outputs may hold only some cells, so unknown ids resolve by rule.
+            try:
+                k = int(float(reach_id))
+                if k >= 0:
+                    return (k + 1, 1, 1)
+            except ValueError:
+                pass
+        return xyz
 
     def get_reach_id(self, ix: int, iy: int, iz: int) -> Optional[str]:
         """

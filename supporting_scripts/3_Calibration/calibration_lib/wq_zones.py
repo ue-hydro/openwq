@@ -50,6 +50,12 @@ def find_topology(model_config: Dict[str, Any]) -> Optional[Dict[str, str]]:
     ``<ancil_dir>`` may be a container path). Returns ``None`` when the model
     has no river network (e.g. a SUMMA-only configuration).
     """
+    # LISFLOOD (openwq_py bridge): every cell is a channel cell AND the land unit
+    # draining to it (same id = cell index); the network is the downstream index
+    # the coupling recorder writes to <OpenWQRecordDir>/static.npz
+    if str(model_config.get("hostmodel") or "").lower() == "lisflood":
+        return _find_topology_lisflood(model_config)
+
     # SUMMA with internally coupled mizuRoute: the network is named by the TOML
     toml = model_config.get("mizuroute_config_path") or ""
     if toml and str(model_config.get("hostmodel") or "").lower() == "summa" and os.path.isfile(toml):
@@ -102,6 +108,21 @@ def find_topology(model_config: Dict[str, Any]) -> Optional[Dict[str, str]]:
     }
 
 
+def _find_topology_lisflood(model_config: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    """``static.npz`` of the LISFLOOD coupling recording named by the settings
+    XML (``OpenWQRecordDir``), or ``LISFLOOD_OPENWQ_RECORD_DIR`` when set."""
+    rec = os.environ.get("LISFLOOD_OPENWQ_RECORD_DIR", "")
+    xml = _control_file(model_config)
+    if not rec and xml and os.path.isfile(xml):
+        m = re.search(r'name="OpenWQRecordDir"\s+value="([^"]+)"',
+                      open(xml, encoding="utf-8", errors="ignore").read())
+        rec = m.group(1) if m else ""
+    p = os.path.join(rec, "static.npz") if rec else ""
+    if not p or not os.path.isfile(p):
+        return None
+    return {"path": p, "format": "lisflood"}
+
+
 def _find_topology_toml(model_config: Dict[str, Any], toml: str) -> Optional[Dict[str, str]]:
     """Topology of a coupled SUMMA + mizuRoute run from its TOML
     (``[hydrofabric] hfabric_path / hfabric_file / varname_*``); the path in the
@@ -147,8 +168,19 @@ def _find_topology_toml(model_config: Dict[str, Any], toml: str) -> Optional[Dic
 
 def read_topology(info: Dict[str, str]) -> Dict[str, Any]:
     """Read reach ids, downstream ids and the HRU -> reach mapping."""
-    import netCDF4 as nc
     import numpy as np
+    if info.get("format") == "lisflood":
+        st = np.load(info["path"])
+        dst = np.asarray(st["dst_ix"]).astype("int64")
+        area = np.asarray(st["pixel_area_m2"], dtype=float).ravel()
+        n = dst.size
+        ids = list(range(n))
+        return {"seg_ids": ids,
+                "down_ids": {i: (int(d) if 0 <= d < n else -1) for i, d in enumerate(dst.tolist())},
+                "hru_ids": ids,
+                "hru_seg": {i: i for i in ids},
+                "hru_area": {i: float(a) for i, a in enumerate(area.tolist())}}
+    import netCDF4 as nc
     ds = nc.Dataset(info["path"])
     try:
         def _arr(name):

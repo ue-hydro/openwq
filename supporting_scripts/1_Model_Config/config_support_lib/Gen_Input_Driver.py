@@ -42,6 +42,16 @@ _SS_ENTRY_GUARD_MAX = 200_000
 # ("native" is detected from the climate file's own time step at run time.)
 _SS_PERIODS_PER_YEAR = {"monthly": 12, "daily": 365, "hourly": 8760}
 
+# OpenWQ compartments of the OS-LISFLOOD host (hostmodel = "lisflood"), in the
+# order the LISFLOOD coupler declares them (lisflood/openwq/coupler.py). Each is
+# a 1-D compartment over LISFLOOD's compressed (masked) grid cells:
+#   SOIL_TOP_A / SOIL_TOP_B  topsoil layers         (LISFLOOD W1a / W1b)
+#   SOIL_SUB                 subsoil                (W2)
+#   UPPER_ZONE / LOWER_ZONE  groundwater reservoirs (UZ / LZ)
+#   CHANNEL                  channel water          (ChanM3)
+LISFLOOD_COMPARTMENTS = ("SOIL_TOP_A", "SOIL_TOP_B", "SOIL_SUB",
+                         "UPPER_ZONE", "LOWER_ZONE", "CHANNEL")
+
 
 def _count_basin_spatial_units(basin_info):
     """Number of features (HRUs for SUMMA / reaches for mizuRoute) in the basin
@@ -197,16 +207,19 @@ def parse_sim_period_from_control_file(
 ) -> List[int]:
     """Extract simulation start/end years from a host-model control file.
 
-    Supports two formats:
+    Supports three formats:
       - **mizuRoute**: ``<sim_start> YYYY-MM-DD HH:MM:SS``
       - **SUMMA**:     ``simStartTime  'YYYY-MM-DD HH:MM'``
+      - **LISFLOOD**:  settings XML ``<textvar name="StepStart" value="DD/MM/YYYY HH:MM">``
+                       / ``StepEnd`` (or step numbers + ``CalendarDayStart``/``DtSec``)
 
     Parameters
     ----------
     file_manager_path : str
-        Path to the host-model control file on the HOST machine.
+        Path to the host-model control file on the HOST machine
+        (for LISFLOOD: the settings XML).
     hostmodel : str
-        ``"mizuroute"`` or ``"summa"``.
+        ``"mizuroute"``, ``"summa"`` or ``"lisflood"``.
 
     Returns
     -------
@@ -251,19 +264,53 @@ def parse_sim_period_from_control_file(
         if m_end:
             end_year = int(m_end.group(1))
 
+    elif hm == "lisflood":
+        # OS-LISFLOOD settings XML:
+        #   <textvar name="StepStart" value="DD/MM/YYYY HH:MM"> (or a step integer)
+        #   <textvar name="StepEnd"   value="DD/MM/YYYY HH:MM"> (or a step integer)
+        # Step integers are offsets (in DtSec) from CalendarDayStart. The first
+        # concrete value is used (later "$(...)" bindings are references).
+        def _textvar(name):
+            m = re.search(r'<textvar\s+name="%s"\s+value="([^"$][^"]*)"' % name, content)
+            return m.group(1).strip() if m else None
+
+        def _year(val):
+            if val is None:
+                return None
+            m = re.match(r'(\d{1,2})/(\d{1,2})/(\d{4})', val)
+            if m:                                   # DD/MM/YYYY [HH:MM]
+                return int(m.group(3))
+            m = re.match(r'(\d{4})-(\d{1,2})-(\d{1,2})', val)
+            if m:                                   # ISO YYYY-MM-DD
+                return int(m.group(1))
+            if re.fullmatch(r'\d+', val):           # step number -> date
+                cal = _textvar("CalendarDayStart")
+                dtsec = _textvar("DtSec")
+                mc = re.match(r'(\d{1,2})/(\d{1,2})/(\d{4})', cal or "")
+                if mc and dtsec and re.fullmatch(r'\d+(\.\d+)?', dtsec):
+                    t0 = datetime.datetime(int(mc.group(3)), int(mc.group(2)),
+                                           int(mc.group(1)))
+                    return (t0 + datetime.timedelta(
+                        seconds=(int(val) - 1) * float(dtsec))).year
+            return None
+
+        start_year = _year(_textvar("StepStart"))
+        end_year = _year(_textvar("StepEnd"))
+
     else:
         raise ValueError(
             f"Cannot auto-detect simulation period: "
-            f"unknown hostmodel '{hostmodel}'. Expected 'mizuroute', 'summa' or 'summa-mizuroute'."
+            f"unknown hostmodel '{hostmodel}'. Expected 'mizuroute', 'summa' or 'lisflood'."
         )
 
     if start_year is None or end_year is None:
+        _tags = {"mizuroute": "<sim_start>/<sim_end> with YYYY-MM-DD format",
+                 "summa": "simStartTime/simEndTime with YYYY-MM-DD format",
+                 "lisflood": 'textvar StepStart/StepEnd ("DD/MM/YYYY HH:MM" or step '
+                             'numbers with CalendarDayStart + DtSec)'}
         raise ValueError(
             f"Cannot auto-detect simulation period from '{file_manager_path}'.\n"
-            f"  Expected tags: "
-            + ("<sim_start>/<sim_end>" if hm == "mizuroute"
-               else "simStartTime/simEndTime")
-            + " with YYYY-MM-DD format.\n"
+            f"  Expected tags: {_tags.get(hm, '?')}.\n"
             f"  Set ss_method_copernicus_period = [start_year, end_year] manually."
         )
 
@@ -779,6 +826,9 @@ def Gen_Input_Driver(
         if not kwargs.get("mizuroute_config_path"):
             raise ValueError("hostmodel 'summa-mizuroute' needs mizuroute_config_path "
                              "(the mizuRoute TOML that SUMMA receives with -c)")
+    elif str(hostmodel).strip().lower() == "lisflood":
+        # OS-LISFLOOD (JRC/GloFAS) through the openwq_py pybind11 bridge.
+        hostmodel = "lisflood"
 
 
     print(f"Project: {project_name}")
@@ -1026,6 +1076,17 @@ def Gen_Input_Driver(
         # carries the river reaches.
         if kwargs.get("mizuroute_config_path"):
             compartment_names.append("RIVER_NETWORK_REACHES")
+    elif (hostmodel == "lisflood"):
+        # OS-LISFLOOD (JRC/GloFAS) coupled through the openwq_py pybind11 bridge.
+        # One OpenWQ cell per LISFLOOD compressed (masked) grid cell; names must
+        # match the compartments declared by the LISFLOOD coupler
+        # (lisflood/openwq/coupler.py COMPARTMENTS, same order).
+        compartment_names = list(LISFLOOD_COMPARTMENTS)
+    else:
+        raise ValueError(
+            f"Unknown hostmodel '{hostmodel}'. "
+            f"Expected 'mizuroute', 'summa' or 'lisflood'."
+        )
 
     ###############
     # Call create_config_json

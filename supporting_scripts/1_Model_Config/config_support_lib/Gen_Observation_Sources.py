@@ -943,6 +943,27 @@ def _waterbase_site_coords(bbox) -> Dict[str, Tuple[float, float]]:
     return coords
 
 
+def _coords_in_search_area(coords, search_area_gdf):
+    """Keep the {site: (lat, lon)} entries that fall inside the search polygon
+    (basin + buffer). Returns the input unchanged when there is no polygon or
+    shapely is unavailable."""
+    if not coords or search_area_gdf is None or len(search_area_gdf) == 0:
+        return coords
+    try:
+        from shapely.geometry import Point
+        from shapely.prepared import prep
+        poly = prep(search_area_gdf.geometry.unary_union)
+        inside = {sid: ll for sid, ll in coords.items()
+                  if poly.contains(Point(ll[1], ll[0]))}
+        print(f"  Waterbase: {len(inside)} of {len(coords)} bounding-box "
+              f"site(s) inside the search area.")
+        return inside
+    except Exception as exc:
+        print(f"  WARNING: Waterbase polygon filter failed ({exc}); "
+              f"using all bounding-box sites.")
+        return coords
+
+
 def _adapter_waterbase(key, ctx) -> pd.DataFrame:
     """Waterbase (Europe): Discodata spatial coords + chunked read of the
     disaggregated CSV, filtered to region sites + target determinands."""
@@ -952,6 +973,11 @@ def _adapter_waterbase(key, ctx) -> pd.DataFrame:
         print("  WARNING: Waterbase needs a bounding box; skipping.")
         return _empty_harmonized()
     coords = _waterbase_site_coords(bbox)
+    # The coordinate service selects by bounding box; for a large basin the box
+    # holds many sites outside it. Keep only the sites inside the search polygon
+    # (the same polygon _refine_to_polygon applies to the merged result), so the
+    # scan below keeps just this basin's rows.
+    coords = _coords_in_search_area(coords, ctx.get("search_area_gdf"))
     if not coords:
         print("  Waterbase: no monitoring sites in area "
               "(or coordinate service unreachable).")
@@ -966,7 +992,10 @@ def _adapter_waterbase(key, ctx) -> pd.DataFrame:
 
     usecols = ["monitoringSiteIdentifier", "observedPropertyDeterminandLabel",
                "resultObservedValue", "resultUom", "phenomenonTimeSamplingDate"]
-    frames, kept, cap = [], 0, 200000
+    # No row cap: a fixed cap stopped the scan part-way through the archive and
+    # silently dropped whole years for large basins. Rows are already limited
+    # to this basin's sites and the target determinands.
+    frames, kept = [], 0
     try:
         import zipfile
         with zipfile.ZipFile(path) as zf:
@@ -987,10 +1016,8 @@ def _adapter_waterbase(key, ctx) -> pd.DataFrame:
                     if len(sub):
                         frames.append(sub)
                         kept += len(sub)
-                        if kept >= cap:
-                            print(f"  Waterbase: reached {cap}-row cap; "
-                                  f"stopping scan early.")
-                            break
+            print(f"  Waterbase: {kept:,} rows kept for "
+                  f"{len(region_sites)} site(s).")
     except Exception as exc:
         print(f"  WARNING: Waterbase CSV read failed ({exc}); skipping.")
         ctx["_status"] = "download_failed"

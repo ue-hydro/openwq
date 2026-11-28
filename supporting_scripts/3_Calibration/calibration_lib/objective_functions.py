@@ -607,7 +607,7 @@ class ObjectiveFunction:
         import re
         s = raw.decode() if isinstance(raw, (bytes, bytearray)) else str(raw)
         s = s.strip()
-        for pre in ("hruId_", "reachID_", "hruid_", "reachid_"):
+        for pre in ("hruId_", "reachID_", "hruid_", "reachid_", "cell_"):
             if s.startswith(pre):
                 s = s[len(pre):]
                 break

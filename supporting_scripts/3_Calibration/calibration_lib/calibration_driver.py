@@ -112,6 +112,19 @@ def _json_default(o):
     return str(o)
 
 
+def _render_results_report_proc(kw):
+    """Child-process entry: render an interim results report.
+
+    Runs in a separate (spawned) process so the evaluations keep running while
+    the HTML is built; the report is CPU-heavy Python and would otherwise hold
+    the interpreter for minutes on large basins. Best-effort."""
+    try:
+        from . import Gen_Calibration_Results_Report as _GRR
+        _GRR.generate_results_report(**kw)
+    except Exception:
+        pass
+
+
 def _write_live_snapshot(results_dir, calibration_results,
                          calibration_settings, in_progress):
     """Persist a JSON snapshot of the current results so a separate
@@ -919,9 +932,42 @@ def run_calibration(
     report_stem = kwargs.get("report_stem")
     _live_history = []          # appended after each optimization evaluation
     _last_report_t = [0.0]
+    _bg_report = {"proc": None, "inline": False}
 
-    def _partial_report(in_progress=True, throttle=0.0):
-        """Write the user-facing results report from results available so far."""
+    def _start_bg_report(kw):
+        """Render an interim report in a spawned process. Returns True when
+        started or still rendering a previous one, False to render inline
+        (arguments not picklable, or processes unavailable)."""
+        if _bg_report["inline"]:
+            return False
+        p = _bg_report["proc"]
+        if p is not None and p.is_alive():
+            return True                 # the previous interim report is still rendering
+        try:
+            import multiprocessing as _mp
+            p = _mp.get_context("spawn").Process(
+                target=_render_results_report_proc, args=(kw,), daemon=True)
+            p.start()
+            _bg_report["proc"] = p
+            return True
+        except Exception as _e:
+            logger.debug(f"Interim report rendered inline ({_e})")
+            _bg_report["inline"] = True
+            return False
+
+    def _stop_bg_report():
+        """Stop an interim report still rendering, so it cannot overwrite the
+        final report written after the optimisation."""
+        p = _bg_report.get("proc")
+        if p is not None and p.is_alive():
+            p.terminate()
+            p.join(10)
+
+    def _partial_report(in_progress=True, throttle=0.0, background=False):
+        """Write the user-facing results report from results available so far.
+
+        ``background=True`` renders the HTML in a separate process (the
+        machine-readable snapshot and matched data are still written here)."""
         if not report_stem or model_config is None:
             return
         now = datetime.now().timestamp()
@@ -1000,13 +1046,16 @@ def run_calibration(
             # (the report's costliest part, growing with stations x evals) so a
             # 100-eval run stays fast; the full report is built at end-of-run and
             # on demand via `--report`.
-            _GRR.generate_results_report(
+            _kw = dict(
                 output_dir=str(work_dir), model_config=model_config,
                 calibration_parameters=calibration_parameters,
                 calibration_settings=_cs, calibration_results=_cr,
                 sensitivity_results=_sr, matched_data=_md,
                 report_stem=report_stem, in_progress=in_progress,
                 defer_heavy_plots=in_progress)
+            if background and in_progress and _start_bg_report(_kw):
+                return
+            _GRR.generate_results_report(**_kw)
         except Exception as _e:
             logger.debug(f"Interim report skipped: {_e}")
 
@@ -1125,7 +1174,7 @@ def run_calibration(
             except Exception:
                 pass
             _ns, _nr, _nb = _repair_invalid_evaluations(
-                work_dir, model_runner, obj_func)
+                work_dir, model_runner, obj_func, n_workers=n_parallel)
             logger.info("Resume repair: %d scanned, %d re-run OK, %d still "
                         "failing.", _ns, _nr, _nb)
             _topup = len(_existing) < max_evaluations
@@ -1539,6 +1588,56 @@ def run_calibration(
 
         return objs
 
+    # Chains on their own (DDS_PARALLEL): each chain runs this on its own
+    # thread, one evaluation after another. Setup and scoring touch shared
+    # state (parameter handler, objective function, live history), so each is
+    # done under a lock; the model run itself (a subprocess) is not.
+    import threading as _threading
+    _setup_lock = _threading.Lock()
+    _score_lock = _threading.Lock()
+
+    def chain_objective(point_opt, eval_num, chain_id):
+        eval_id = int(start_eval) + int(eval_num)
+        params_opt = np.asarray(point_opt)
+        params_real = np.array([
+            ParameterHandler.transform_to_real(p, t)
+            for p, t in zip(params_opt, transforms)
+        ])
+        with _setup_lock:
+            eval_dir = param_handler.setup_working_directory(
+                eval_id, calibration_parameters, params_real)
+            param_handler.apply_parameters(
+                eval_dir, calibration_parameters, params_real)
+            with open(eval_dir / "parameters.json", 'w') as f:
+                json.dump({nm: float(v) for nm, v
+                           in zip(param_names, params_real)}, f, indent=2)
+        logger.info(f"Evaluation {eval_id} (chain {chain_id}) running")
+        ok, rt, err = model_runner.run_single_evaluation(
+            eval_dir, str(eval_dir / "openWQ_master.json"), eval_id)
+        with _score_lock:
+            _register_eval_outcome(ok, eval_id, eval_dir, err)
+            if ok:
+                obj_val = obj_func.compute(eval_dir / "openwq_out")
+                _append_all_simulated(eval_id)
+            else:
+                logger.warning(f"Evaluation {eval_id} failed: {err}")
+                obj_val = 1e10
+            with open(eval_dir / "objective.txt", 'w') as f:
+                f.write(f"objective: {obj_val}\n")
+                f.write(f"success: {ok}\n")
+            logger.info(f"Evaluation {eval_id}: obj = {obj_val:.6f}, "
+                        f"runtime = {rt:.1f}s")
+            _live_history.append({
+                "eval_id": int(eval_id),
+                "objective": float(obj_val),
+                "parameters": {nm: float(v) for nm, v
+                               in zip(param_names, params_real)},
+                "chain": int(chain_id),
+            })
+            # interim report: snapshot here, HTML in a separate process
+            _partial_report(in_progress=True, throttle=300.0, background=True)
+        return obj_val
+
     # =========================================================================
     # Run Optimization
     # =========================================================================
@@ -1616,11 +1715,30 @@ def run_calibration(
             n_chains=n_parallel,
             seed=random_seed
         )
-        result = optimizer.optimize(
-            batch_objective,
-            initial_point=initial_opt,
-            callback=checkpoint_callback
-        )
+        # Scheduling of the chains:
+        #   "own"      - each chain starts its next run as soon as its previous
+        #                run is scored (no waiting for the slowest chain);
+        #   "lockstep" - all chains advance together, one round at a time.
+        # Both evaluate exactly the same candidates (the chains are
+        # independent), so the result is the same. "auto" = "own" for native /
+        # Apptainer runs; Docker keeps "lockstep" (its memory guard sizes each
+        # round from the container's measured memory).
+        _sched = str(kwargs.get("parallel_schedule") or "auto").lower()
+        if _sched == "auto":
+            _sched = ("own" if container_runtime in ("native", "apptainer")
+                      and int(n_parallel or 1) > 1 else "lockstep")
+        if _sched == "own":
+            result = optimizer.optimize_async(
+                chain_objective,
+                initial_point=initial_opt,
+                callback=checkpoint_callback
+            )
+        else:
+            result = optimizer.optimize(
+                batch_objective,
+                initial_point=initial_opt,
+                callback=checkpoint_callback
+            )
     else:
         raise ValueError(f"Unknown algorithm: {algorithm}")
 
@@ -1631,6 +1749,7 @@ def run_calibration(
     logger.info("=" * 60)
     logger.info("POST-PROCESSING RESULTS")
     logger.info("=" * 60)
+    _stop_bg_report()       # an interim report must not overwrite the final one
 
     # Transform best parameters back to real space
     best_params_real = {
@@ -1959,21 +2078,115 @@ def run_calibration(
     }
     _write_live_snapshot(results_dir, _snap_cr, _snap_cs, in_progress=False)
 
+    # Optional disk saving: keep the model output (HDF5) of the best K
+    # evaluations only. Every evaluation keeps its parameters, objective and
+    # station series (results/all_simulated.csv); "all" (default) keeps all.
+    _keep = kwargs.get("keep_eval_outputs", "all")
+    _keep_n = None
+    if _keep not in (None, "", "all"):
+        try:
+            _keep_n = int(_keep)
+        except (TypeError, ValueError) as _e:
+            logger.warning(f"keep_eval_outputs={_keep!r} ignored ({_e})")
+
     # End-of-run: build the FULL report ONCE (heavy observed-vs-simulated plots,
     # with the best-fit rebuilt from the global-best eval folder).  Interim
     # per-eval reports defer those plots for speed, so this is where the complete
     # report is produced automatically; `--report` reproduces it on demand.
+    _rr_kw = dict(calibration_work_dir=str(work_dir), model_config=model_config,
+                  calibration_parameters=calibration_parameters,
+                  calibration_settings=_snap_cs, report_stem=report_stem)
+    # In a cascade the next stage needs only results/best_parameters.json
+    # (written above), not this HTML: render it (then prune) in a separate
+    # process so the next stage's runs start at once. The process is not a
+    # daemon, so the run waits for it before exiting.
+    if kwargs.get("_cascade_stage") and kwargs.get("background_stage_report", True):
+        try:
+            import multiprocessing as _mp
+            _p = _mp.get_context("spawn").Process(
+                target=_stage_report_and_prune_proc, args=(_rr_kw, _keep_n),
+                daemon=False)
+            _p.start()
+            logger.info(f"Stage report{' + output pruning' if _keep_n else ''} "
+                        f"continue in the background (pid {_p.pid}); the next "
+                        f"stage starts now")
+            return calibration_results
+        except Exception as _e:
+            logger.debug(f"Stage report rendered inline ({_e})")
     try:
-        regenerate_results_report(
-            calibration_work_dir=str(work_dir),
-            model_config=model_config,
-            calibration_parameters=calibration_parameters,
-            calibration_settings=_snap_cs,
-            report_stem=report_stem)
+        regenerate_results_report(**_rr_kw)
     except Exception as _e:
         logger.debug(f"End-of-run full report skipped: {_e}")
+    if _keep_n:
+        _prune_eval_outputs(work_dir, _keep_n)
 
     return calibration_results
+
+
+def _stage_report_and_prune_proc(rr_kw, keep_n):
+    """Child-process entry: a cascade stage's full report, then (optionally)
+    the output pruning - in that order, so the report reads every output it
+    needs before any is removed."""
+    try:
+        regenerate_results_report(**rr_kw)
+    except Exception:
+        pass
+    if keep_n:
+        try:
+            _prune_eval_outputs(rr_kw["calibration_work_dir"], keep_n)
+        except Exception:
+            pass
+
+
+# Marker left in openwq_out/ of an evaluation whose HDF5 was removed by
+# keep_eval_outputs; resume treats such an evaluation as run (not re-run).
+_PRUNED_MARKER = "PRUNED_OUTPUT.txt"
+
+
+def _prune_eval_outputs(work_dir, keep: int) -> int:
+    """Delete the HDF5 output of every evaluation except the ``keep`` best
+    (lowest objective) successful ones. Returns the number pruned."""
+    import re as _re
+    work_dir = Path(work_dir)
+    scored = []
+    for d in sorted((work_dir / "evaluations").glob("eval_*")):
+        f = d / "objective.txt"
+        o = _REPORT_PENALTY
+        try:
+            t = f.read_text()
+            m = _re.search(r"objective:\s*([-0-9eE.+]+)", t)
+            if m and "success: True" in t:
+                o = float(m.group(1))
+        except (OSError, ValueError):
+            pass
+        scored.append((o, d))
+    scored.sort(key=lambda x: x[0])
+    keep = max(1, int(keep))
+    n_pruned, freed = 0, 0
+    for o, d in scored[keep:]:
+        out = d / "openwq_out"
+        h5s = list(out.rglob("*.h5")) if out.is_dir() else []
+        if not h5s:
+            continue
+        for p in h5s:
+            try:
+                freed += p.stat().st_size
+                p.unlink()
+            except OSError:
+                pass
+        try:
+            (out / _PRUNED_MARKER).write_text(
+                "Model output removed after the run (keep_eval_outputs); this "
+                "evaluation's parameters, objective and station series are kept.\n"
+                f"objective: {o}\n")
+        except OSError:
+            pass
+        n_pruned += 1
+    if n_pruned:
+        logger.info(f"keep_eval_outputs={keep}: kept the model output of the "
+                    f"{min(keep, len(scored))} best evaluations, removed it from "
+                    f"{n_pruned} others ({freed / 1e9:.1f} GB)")
+    return n_pruned
 
 
 # Failure penalty an evaluation gets when it cannot be scored (must match
@@ -2043,6 +2256,10 @@ def _eval_has_valid_h5(eval_dir) -> bool:
     out = Path(eval_dir) / "openwq_out"
     if not out.is_dir():
         return False
+    # Output removed on purpose by keep_eval_outputs after a successful run:
+    # the evaluation ran and was scored, so it is not re-run.
+    if (out / _PRUNED_MARKER).is_file():
+        return True
     # openWQ writes its HDF5 output under openwq_out/HDF5/ (not the top level),
     # so search recursively for the scored ``*-main.h5`` files.
     h5s = [p for p in out.rglob("*.h5") if p.is_file() and p.stat().st_size > 0]
@@ -2062,7 +2279,7 @@ def _eval_has_valid_h5(eval_dir) -> bool:
     return False
 
 
-def _repair_invalid_evaluations(work_dir, model_runner, obj_func):
+def _repair_invalid_evaluations(work_dir, model_runner, obj_func, n_workers=1):
     """Re-run, IN PLACE, every calibration evaluation whose folder exists but
     produced no usable model output (fails ``_eval_has_valid_h5``).
 
@@ -2072,18 +2289,29 @@ def _repair_invalid_evaluations(work_dir, model_runner, obj_func):
     (``objective:``/``success:``) so the downstream best-fit scan and report
     reflect the real result.  Stale/partial ``openwq_out/`` is cleared first so
     the post-run validity check is honest.  Skips the validation re-run folder
-    (``eval_999999``).  Returns ``(n_scanned, n_reran_ok, n_still_failing)``."""
+    (``eval_999999``).  Returns ``(n_scanned, n_reran_ok, n_still_failing)``.
+
+    The re-runs go ``n_workers`` at a time (the run's ``n_parallel``): an HPC job
+    stopped by its wall time leaves one unfinished evaluation per parallel
+    slot, and repairing those one by one would leave the node idle for hours.
+    The model runs in worker threads (as the async DDS chains do); scoring and
+    the ``objective.txt`` writes stay in this thread, one at a time."""
     import re as _re, shutil as _sh
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     evdir = Path(work_dir) / "evaluations"
     if not evdir.is_dir():
         return (0, 0, 0)
     n_scan = n_ok = n_bad = 0
+    todo = []
     for d in sorted(evdir.glob("eval_*")):
         m = _re.search(r"eval_(\d+)", d.name)
         if not m or "999999" in d.name:
             continue
         n_scan += 1
-        if _eval_has_valid_h5(d):
+        # Every evaluation path writes objective.txt only after the model has
+        # finished and been scored, so a folder without it was interrupted
+        # (e.g. the job hit its wall time) even if its partial H5 opens.
+        if _eval_has_valid_h5(d) and (d / "objective.txt").is_file():
             continue                      # already ran properly — leave it
         eval_id = int(m.group(1))
         master = d / "openWQ_master.json"
@@ -2092,38 +2320,61 @@ def _repair_invalid_evaluations(work_dir, model_runner, obj_func):
                            f"cannot re-run; leaving as-is.")
             n_bad += 1
             continue
-        logger.info(f"  eval_{eval_id:04d}: no usable model output — re-running…")
         out = d / "openwq_out"
         if out.is_dir():
             try:
                 _sh.rmtree(out)           # drop stale/partial output
             except OSError:
                 pass
+        todo.append((eval_id, d, master))
+
+    def _rerun(item):
+        eval_id, d, master = item
+        logger.info(f"  eval_{eval_id:04d}: no usable model output — re-running…")
         try:
             success, _rt, error = model_runner.run_single_evaluation(
                 d, str(master), eval_id)
         except Exception as _e:
             success, error = False, str(_e)
-        ok = bool(success) and _eval_has_valid_h5(d)
-        if ok:
-            try:
-                obj_val = obj_func.compute(out)
-            except Exception as _e:
-                logger.warning(f"  eval_{eval_id:04d}: could not score ({_e})")
-                obj_val, ok = 1e10, False
-        else:
-            obj_val = 1e10
-        with open(d / "objective.txt", "w") as f:
-            f.write(f"objective: {obj_val}\n")
-            f.write(f"success: {ok}\n")
-        if ok:
-            n_ok += 1
-            logger.info(f"  eval_{eval_id:04d}: re-run OK, obj = {obj_val:.6f}")
-        else:
-            n_bad += 1
-            logger.warning(f"  eval_{eval_id:04d}: STILL failing after re-run "
-                           f"({error or 'no usable output'})")
+        return item, success, error
+
+    n_workers = max(1, min(int(n_workers or 1), len(todo) or 1))
+    if todo:
+        logger.info("Resume repair: re-running %d evaluation(s), %d at a time",
+                    len(todo), n_workers)
+    with ThreadPoolExecutor(max_workers=n_workers) as _ex:
+        _futs = [_ex.submit(_rerun, it) for it in todo]
+        for _fut in as_completed(_futs):
+            (eval_id, d, master), success, error = _fut.result()
+            n_ok, n_bad = _score_repaired_eval(eval_id, d, success, error, obj_func,
+                                               n_ok, n_bad)
     return (n_scan, n_ok, n_bad)
+
+
+def _score_repaired_eval(eval_id, d, success, error, obj_func, n_ok, n_bad):
+    """Score one re-run evaluation and rewrite its objective.txt (helper of
+    _repair_invalid_evaluations; returns the updated ok / failing counts)."""
+    out = d / "openwq_out"
+    ok = bool(success) and _eval_has_valid_h5(d)
+    if ok:
+        try:
+            obj_val = obj_func.compute(out)
+        except Exception as _e:
+            logger.warning(f"  eval_{eval_id:04d}: could not score ({_e})")
+            obj_val, ok = 1e10, False
+    else:
+        obj_val = 1e10
+    with open(d / "objective.txt", "w") as f:
+        f.write(f"objective: {obj_val}\n")
+        f.write(f"success: {ok}\n")
+    if ok:
+        n_ok += 1
+        logger.info(f"  eval_{eval_id:04d}: re-run OK, obj = {obj_val:.6f}")
+    else:
+        n_bad += 1
+        logger.warning(f"  eval_{eval_id:04d}: STILL failing after re-run "
+                       f"({error or 'no usable output'})")
+    return n_ok, n_bad
 
 
 def _load_checkpoint_best(work_dir):

@@ -366,10 +366,14 @@ class ParameterHandler:
 
         # Copy the processed input config, skipping report-only / bulky
         # artefacts (clipped observations + source caches, any HDF5 output).
+        # 'obs_cache' = the observation sources' download cache (GRQA/Waterbase/
+        # GEMStat archives, up to ~1 GB). The model never reads it and scoring
+        # uses the work folder's calibration_observations.csv, so it is not
+        # copied into every evaluation.
         shutil.copytree(
             src_in, eval_dir / "openwq_in",
             ignore=shutil.ignore_patterns(
-                'obs_clipped_data', 'obs_cache_*', 'grqa_clipped_data',
+                'obs_clipped_data', 'obs_cache', 'obs_cache_*', 'grqa_clipped_data',
                 'HDF5', '*.h5', '*.nc'))
         shutil.copy2(src_master, eval_dir / "openWQ_master.json")
         (eval_dir / "openwq_out" / "HDF5").mkdir(parents=True, exist_ok=True)
