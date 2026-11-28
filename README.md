@@ -18,8 +18,6 @@ OpenWQ couples with existing hydrological and hydrodynamic models to enable mult
 	- [Table of Contents](#table-of-contents)
 	- [Introduction](#introduction)
 	- [Branches](#branches)
-		- [Active](#active)
-		- [Notes](#notes)
 	- [Compiling](#compiling)
 		- [Summa-OpenWQ](#summa-openwq)
 			- [Common Steps](#common-steps)
@@ -57,22 +55,20 @@ OpenWQ couples with existing hydrological and hydrodynamic models to enable mult
 -->
 
 ## Branches
-### Active
-* main: primary branch with latest verified updates to the working code 
-* development: used to verify updates from feature branches before merging with main
-* supporting_scripts: feature branch for development of supporting Python and MATLAB scripts
-* wrapper_interfaces: feature branch for development of wrapper interfaces between SUMMA and OpenWQ, and MESH and OpenWQ
-* expression_evaluation_optimization: feature branch for optimizing string parsing and the computation of mathematical expressions
-* optimization_sink_source: feature branch
+| Branch | What it is |
+|---|---|
+| `version_2_dev` | **Current development version.** All new work goes here (or on feature branches cut from it). |
+| `version_1` | **The version of the EMS paper.** Frozen copy of `master` at release `v1.1.1` (commit `2a090f0`); use it to reproduce the paper. |
 
-### Notes
-* Note that the primary branch (formerly known as "master") was renamed as "main"
-* If using a local clone with the previous naming scheme, the clone may be updated using the following Git commands:
 ```
-$ git branch -m master main
-$ git fetch -p origin
-$ git branch -u origin/main main
+# current development version
+git clone -b version_2_dev https://github.com/ue-hydro/openwq.git
+# EMS paper version
+git clone -b version_1 https://github.com/ue-hydro/openwq.git
 ```
+
+* `version_2_dev` started from `version_2_development_add_ML` with `feature/lisflood-host` merged in. `version_2_development_add_ML` stays available for existing run set-ups, but new work no longer goes there.
+* The other branches (`master`, `develop` and older feature branches) are kept for reference.
 
 ## Compiling
 * CMake: [CMakeLists.txt](CMakeLists.txt) is provided
@@ -85,7 +81,7 @@ Below are the steps to compile SUMMA with OpenWQ integration.
 #### Common Steps
  1. Clone SUMMA: `git clone -b develop https://github.com/ashleymedin/summa.git`
  2. `cd summa/build/source/openwq`
- 3. Clone OpenWQ: `git clone -b develop git@github.com:ue-hydro/openwq.git`
+ 3. Clone OpenWQ: `git clone -b version_2_dev git@github.com:ue-hydro/openwq.git` (EMS paper version: `-b version_1`)
    
 #### macOS
 Native macOS compilation is currently not supported. Please use Docker.
@@ -164,7 +160,7 @@ RUNNING SUMMA-OPENWQ WITH THE CONTAINER:
 SUMMA's `develop` branch runs mizuRoute inside its own time loop and carries the OpenWQ coupling for that pair (one OpenWQ instance for the land compartments and the river reaches; merged in October 2026).
 
  1. Clone SUMMA with its submodules: `git clone -b develop --recurse-submodules https://github.com/CH-Earth/summa.git` (ue-hydro fork: [summa-mizuroute-openwq](https://github.com/ue-hydro/summa-mizuroute-openwq))
- 2. `cd summa/build/source/openwq` and clone OpenWQ (default branch; the target is not on `develop` yet): `git clone https://github.com/ue-hydro/openwq.git`
+ 2. `cd summa/build/source/openwq` and clone OpenWQ on `version_2_dev` (the target is not in `version_1`): `git clone -b version_2_dev https://github.com/ue-hydro/openwq.git`
  3. `cd openwq` and build with the dedicated target: `cmake -DHOST_MODEL_TARGET=summa-mizuroute_openwq -DCMAKE_BUILD_TYPE=Release . && make -j 2` (SUMMA is a shared library: a shared PhreeqcRM is built once into `build/source/openwq/_deps`, or pass `-DSUMMA_PHREEQCRM_DIR`). In an Apptainer/Singularity container bind the WHOLE SUMMA tree, `apptainer shell --bind <summa>:/code/summa openwq.sif`, and configure from `/code/summa/build/source/openwq/openwq`
  4. Run from the folder holding `openWQ_master.json`, as a single process: `bin/summa-mizuroute_openwq_Release -m fileManager.txt -c mizuroute.toml` (the TOML sets `[simulation] use_mizuroute = true`). With Apptainer run with the same tree bind as the build (`apptainer exec --bind <summa>:/code/summa --bind $(pwd):/case --pwd /case openwq.sif /code/summa/build/source/openwq/openwq/bin/summa-mizuroute_openwq_Release -m ... -c ...`): the executable keeps the build paths of `libsumma.so` and `libPhreeqcRM.so`
  5. In the configuration template use `hostmodel = "summa-mizuroute"` with `mizuroute_config_path`

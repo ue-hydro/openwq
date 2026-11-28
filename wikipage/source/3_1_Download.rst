@@ -19,7 +19,21 @@ To clone OpenWQ in your machine you should first install `Git <https://git-scm.c
 
 Now, lets clone the OpenWQ project in that folder. Go back to the Terminal, and run the following git command:
 
-``git clone https://github.com/ue-hydro/openwq.git``
+``git clone -b version_2_dev https://github.com/ue-hydro/openwq.git``
+
+.. note::
+
+   **Which branch?**
+
+   * ``version_2_dev``: the **current development version**. All new work goes here
+     (or on feature branches cut from it). Use it unless you need to reproduce the paper.
+   * ``version_1``: the **version of the EMS paper**, a frozen copy of ``master`` at
+     release ``v1.1.1`` (commit ``2a090f0``). Clone it with
+     ``git clone -b version_1 https://github.com/ue-hydro/openwq.git``.
+
+   ``version_2_dev`` started from ``version_2_development_add_ML`` with
+   ``feature/lisflood-host`` merged in; ``version_2_development_add_ML`` stays available
+   for existing run set-ups, but new work no longer goes there.
 
 This will create a new folder named ``openwq`` that will contain the OpenWQ project, which consists of:
 

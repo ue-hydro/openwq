@@ -29,8 +29,9 @@ Development Setup
 
 ::
 
-    # Clone repository
-    git clone --recurse-submodules https://github.com/ue-hydro/openwq.git
+    # Clone repository: current development version (branch version_2_dev);
+    # version_1 is the frozen EMS paper version
+    git clone -b version_2_dev --recurse-submodules https://github.com/ue-hydro/openwq.git
 
     # Build in debug mode (requires at least 16 GB RAM)
     # Pick a host-model target (e.g. summa_openwq, mizuroute_openwq, fluxos_openwq, ...)
@@ -38,4 +39,5 @@ Development Setup
     make -j 2
 
     # Run synthetic tests to verify setup
-    # Make changes on a feature branch and submit a pull request
+    # Make changes on a feature branch cut from version_2_dev and submit a
+    # pull request against version_2_dev

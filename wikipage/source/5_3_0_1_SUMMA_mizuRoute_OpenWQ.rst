@@ -61,7 +61,7 @@ Build and run
 
     git clone -b develop --recurse-submodules https://github.com/CH-Earth/summa.git
     cd summa/build/source/openwq
-    git clone https://github.com/ue-hydro/openwq.git      # default branch (the target is not on develop yet)
+    git clone -b version_2_dev https://github.com/ue-hydro/openwq.git   # the target is not in version_1
     cd openwq
     cmake -DHOST_MODEL_TARGET=summa-mizuroute_openwq -DCMAKE_BUILD_TYPE=Release .
     make -j 2

@@ -462,16 +462,20 @@ git clone https://github.com/ue-hydro/FLUXOS_cpp.git
 <span class="comment"># Example for Mizuroute:</span>
 cd .../route/build/openwq
 
-<span class="comment"># Clone OpenWQ (use develop branch)</span>
-git clone -b develop https://github.com/ue-hydro/openwq.git
+<span class="comment"># Clone OpenWQ: current development version (branch version_2_dev)</span>
+git clone -b version_2_dev https://github.com/ue-hydro/openwq.git
+<span class="comment"># EMS paper version instead: -b version_1</span>
 <span class="comment"># SUMMA with internal mizuRoute: OpenWQ goes in summa/build/source/openwq</span>
-<span class="comment"># and uses the default branch (the target is not on develop yet)</span>
+<span class="comment"># (branch version_2_dev; the target is not in version_1)</span>
 cd summa/build/source/openwq
-git clone https://github.com/ue-hydro/openwq.git
+git clone -b version_2_dev https://github.com/ue-hydro/openwq.git
                             </pre>
                         </div>
                         <div class="highlight-box info" style="margin-top: 15px;">
                             <strong>Note:</strong> The exact path to the OpenWQ directory varies by host model. However, it is always located inside a folder named "openwq" inside or close to where the hostmodel code is located.
+                        </div>
+                        <div class="highlight-box info" style="margin-top: 10px;">
+                            <strong>Branches:</strong> <code>version_2_dev</code> = current development version (all new work) &middot; <code>version_1</code> = EMS paper version (frozen copy of <code>master</code>, release v1.1.1).
                         </div>
                     </div>
                 </div>
@@ -763,10 +767,10 @@ git clone -b develop --recurse-submodules \
     https://github.com/CH-Earth/summa.git
 <span class="comment">#    (ue-hydro fork: github.com/ue-hydro/summa-mizuroute-openwq)</span>
 
-<span class="comment"># 2. OpenWQ inside the SUMMA tree (git-ignored there); default branch:</span>
-<span class="comment">#    the target is not on the develop branch of OpenWQ yet</span>
+<span class="comment"># 2. OpenWQ inside the SUMMA tree (git-ignored there); branch</span>
+<span class="comment">#    version_2_dev (the target is not in version_1)</span>
 cd summa/build/source/openwq
-git clone https://github.com/ue-hydro/openwq.git
+git clone -b version_2_dev https://github.com/ue-hydro/openwq.git
 
 <span class="comment"># 3. Build from OpenWQ's CMake (SUMMA tree = ExternalProject)</span>
 cd openwq
