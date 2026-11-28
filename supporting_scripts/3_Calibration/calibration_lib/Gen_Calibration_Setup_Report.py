@@ -3241,6 +3241,15 @@ def _build_interactive_execution_section(
                 "parameters, objective and station series, and the reports "
                 "use the best ones. Basins with many output reaches write "
                 "~0.2 GB per evaluation.")}
+            {rh.build_form_number(
+                "model_timeout_hours", "Max time per model run (h)", 2,
+                min_val=0.1, step=0.5,
+                hint="Wall-clock limit of ONE model run. A run that takes "
+                     "longer is stopped and scored as failed (protects "
+                     "against hung runs). Set it well above the longest "
+                     "expected evaluation: slow set-ups (large basins, "
+                     "stiff kinetics, a full year per evaluation) can need "
+                     "many hours.")}
         </div>
     </div>
 
@@ -5723,6 +5732,10 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     // Model output kept after the run: 'all' | 'best N'.
     var _keoEl = document.getElementById('keep_eval_outputs');
     s.keep_eval_outputs = _keoEl ? _keoEl.value : 'all';
+    // Wall-clock limit of one model run (hours; default 2 h).
+    var _mtoEl = document.getElementById('model_timeout_hours');
+    s.model_timeout_hours = _mtoEl ? (parseFloat(_mtoEl.value) || 2) : 2;
+    if (s.model_timeout_hours <= 0) s.model_timeout_hours = 2;
     // openWQ debug-mode override (default OFF — diagnostics are a drag here).
     var _rmdEl = document.getElementById('run_mode_debug');
     s.run_mode_debug = _rmdEl ? !!_rmdEl.checked : false;
@@ -6069,6 +6082,11 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     var _keoN = String(s.keep_eval_outputs || 'all').match(/\d+/);
     lines.push('keep_eval_outputs = ' + (_keoN ? _keoN[0] : '"all"'));
     lines.push('');
+    lines.push('# Wall-clock limit of ONE model run, in seconds. A run that takes longer');
+    lines.push('# is stopped and scored as failed. Keep it well above the longest');
+    lines.push('# expected evaluation.');
+    lines.push('model_timeout_seconds = ' + Math.round((s.model_timeout_hours || 2) * 3600));
+    lines.push('');
     lines.push('# openWQ debug-mode override for calibration. The model config may');
     lines.push('# set run_mode_debug=True (useful when configuring), but it makes');
     lines.push('# openWQ write 5 extra diagnostic HDF5 files per species/compartment');
@@ -6358,6 +6376,8 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     lines.push('        resume=args.resume,');
     lines.push('        clean_work_dir=clean_work_dir,');
     lines.push('        keep_eval_outputs=keep_eval_outputs,');
+    lines.push('        # Wall-clock limit of one model run (s).');
+    lines.push('        model_timeout_seconds=model_timeout_seconds,');
     lines.push('        # Force openWQ debug mode off (default) so evals skip the');
     lines.push('        # 5 diagnostic HDF5 files per species/compartment.');
     lines.push('        run_mode_debug=run_mode_debug,');
