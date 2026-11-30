@@ -107,6 +107,20 @@ calibration_work_dir = "/Users/diogocosta/Documents/openwq_code/calibration_work
 calibration_period = None
 spinup_period = None
 
+# ── Optional (LISFLOOD host, native replay): START STATE of every evaluation ─
+# openWQ state (.npz) written by the LISFLOOD replay with --state-out, e.g. the
+# end of a multi-year spin-up that cycles the recording:
+#   python replay.py <OpenWQRecordDir> <openwq_in>/openWQ_master.json --no-budget \
+#          --state-out state_y1.npz                       # year 1 (cold start)
+#   python replay.py ... --state-in state_y1.npz --state-out state_y2.npz  # year 2 ...
+# Each evaluation's replay then starts from this state (replay --state-in: the
+# mass of every species in every cell + compartment) instead of the model
+# config's initial conditions; spinup_period still runs unscored on top of it.
+# Keep the file INSIDE the basin folder so the HPC copy step ships it (and the
+# re-point step rewrites its path). None → cold start (initial conditions).
+#   start_state = "/path/to/basin/openwq_spinup/state_y4.npz"
+start_state = None
+
 # Optional: path to an HPC settings JSON that pre-fills the HPC / Apptainer
 # fields in the interactive report (Execution tab) — HPC username, host,
 # working dir, .sif path, and the SLURM directives.  Defaults to the shipped
@@ -143,6 +157,10 @@ try:
     spinup_period
 except NameError:
     spinup_period = None
+try:
+    start_state
+except NameError:
+    start_state = None
 
 
 # ╔═══════════════════════════════════════════════════════════════════════╗
@@ -330,6 +348,8 @@ def _main():
                                     if calibration_period else None),
         default_spinup_period=(tuple(spinup_period)
                                if spinup_period else None),
+        default_start_state=(os.path.abspath(start_state)
+                             if start_state else None),
     )
 
     if report_path:

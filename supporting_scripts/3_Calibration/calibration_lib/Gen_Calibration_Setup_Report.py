@@ -1130,6 +1130,9 @@ def generate_interactive_setup(
     calibration_template_path: Optional[str] = None,
     default_calibration_period: Optional[tuple] = None,
     default_spinup_period: Optional[tuple] = None,
+    # LISFLOOD (native replay): openWQ state (.npz, replay --state-out) every
+    # evaluation starts from (replay --state-in); None = initial conditions.
+    default_start_state: Optional[str] = None,
     module_parameters: Optional[Dict[str, List[Dict]]] = None,
     module_selections: Optional[Dict[str, Any]] = None,
     species_obs_availability: Optional[Dict[str, Dict[str, Any]]] = None,
@@ -1637,7 +1640,8 @@ def generate_interactive_setup(
             _rt_default,
             hpc_defaults=_hpc_defaults,
             hostmodel=model_config.get("hostmodel", ""),
-            native_command=_lisflood_replay_command(model_config)))
+            native_command=_lisflood_replay_command(
+                model_config, start_state=default_start_state)))
         H.append('</div>')
 
         H.append('</div>')  # config-pane
@@ -2681,7 +2685,8 @@ def _discover_cell_dims(output_dir, species_list=None):
     return (nx, ny, nz)
 
 
-def _lisflood_replay_command(model_config: Dict[str, Any]) -> str:
+def _lisflood_replay_command(model_config: Dict[str, Any],
+                             start_state: Optional[str] = None) -> str:
     """Default model command of a LISFLOOD-openWQ calibration (runtime
     "native"): one evaluation replays the LISFLOOD fluxes recorded by the
     coupling recorder (``OpenWQRecordDir`` of the LISFLOOD settings XML =
@@ -2690,7 +2695,11 @@ def _lisflood_replay_command(model_config: Dict[str, Any]) -> str:
     openWQ inputs. ``{eval_dir}`` / ``{master_json}`` are filled per evaluation.
     The Python is the one the openwq_py build was made for: ``OWQ_PYTHON`` if
     set, else a ``python3.X`` (X from the build's file name) of this conda
-    installation, else ``python3``. Empty string for other hosts."""
+    installation, else ``python3``. Empty string for other hosts.
+    ``start_state`` (calibration config ``start_state``): openWQ state saved by
+    a previous replay (``--state-out``, e.g. the end of a spin-up); every
+    evaluation then starts from it (``--state-in``) instead of the initial
+    conditions."""
     import glob as _glob
     import re as _re
     import shutil as _sh
@@ -2731,9 +2740,16 @@ def _lisflood_replay_command(model_config: Dict[str, Any]) -> str:
                 except Exception:
                     continue
     py = py or "python3"
+    state = ""
+    if start_state:
+        state = os.path.abspath(str(start_state))
+        if not os.path.isfile(state):
+            logger.warning(f"start_state not found: {state} - every evaluation "
+                           "would fail; produce it with replay.py --state-out first")
     return (f"cd {{eval_dir}} && {py} {replay or '<path to replay.py>'} "
             f"{record or '<OpenWQRecordDir of the LISFLOOD settings>'} "
-            "{master_json} --no-budget --diag-dir {eval_dir}")
+            "{master_json} --no-budget --diag-dir {eval_dir}"
+            + (f" --state-in {state}" if state else ""))
 
 
 def _runtime_default_for_this_machine(configured: str, hostmodel: str = "") -> str:
@@ -3178,7 +3194,10 @@ def _build_interactive_execution_section(
                 <div class="hint" style="margin-top:.3rem;">One evaluation = replay of the LISFLOOD
                     fluxes recorded by the coupling recorder (OpenWQRecordDir of the LISFLOOD settings)
                     with this evaluation's openWQ inputs, through openWQ's Python bridge.
-                    <code>{{eval_dir}}</code> and <code>{{master_json}}</code> are filled per evaluation.</div>
+                    <code>{{eval_dir}}</code> and <code>{{master_json}}</code> are filled per evaluation.
+                    <code>--state-in</code> (from <code>start_state</code> in the calibration config):
+                    every evaluation starts from that saved openWQ state (e.g. the end of a
+                    spin-up) instead of the initial conditions.</div>
             </div>
         </div>""" if _is_lisflood else "")
     # Stale-folder handling defaults to the runtime: docker -> prompt (interactive),
@@ -7412,6 +7431,14 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
           L.push('fi');
         } else {
           L.push('# NOTE: could not read the replay command - check command_template in "$RUN".');
+        }
+        // start state of every evaluation (calibration config start_state ->
+        // replay --state-in): shipped with the basin by the copy step
+        if (/--state-in\s/.test(String(s.command_template || ''))) {
+          L.push('# Start state of every evaluation (replay --state-in), re-pointed above:');
+          L.push('STATE=$(grep -o -- \'--state-in [^ "]*\' "$RUN" | head -1 | cut -d" " -f2)');
+          L.push('[ -f "$STATE" ] || { echo "ERROR: start state not found on the HPC: $STATE"; echo "       Keep start_state inside the basin folder and run the copy step (3.3)."; exit 1; }');
+          L.push('echo "Start state of every evaluation: $STATE"');
         }
       }
       L.push('# Point the model config at the SHIPPED config_support_lib (step 3.3 copied it to');
