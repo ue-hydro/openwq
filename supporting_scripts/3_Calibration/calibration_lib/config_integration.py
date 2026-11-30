@@ -64,7 +64,7 @@ _EXCLUDED_VARS = {
     # Bookkeeping entries stored on the returned config dict — never
     # forwarded to Gen_Input_Driver.
     _MANIFEST_CFG_KEY,
-    '_model_config_path',
+    '_model_config_path', '_model_config_cwd',
 }
 
 
@@ -170,10 +170,15 @@ def load_model_config(model_config_path: str) -> Dict[str, Any]:
 
     namespace = {'__builtins__': __builtins__}
 
+    config_cwd = None
     try:
         sys.path.insert(0, config_dir)
         os.chdir(config_dir)
         exec(compile(config_content, model_config_path, 'exec'), namespace)
+        # The directory the config works in after its own setup: a config may
+        # chdir itself (e.g. into openWQ's 1_Model_Config so the template's
+        # relative paths resolve), and its relative paths are meant from there.
+        config_cwd = os.getcwd()
     except Exception as e:
         raise RuntimeError(
             f"Failed to load model config from {model_config_path}: {e}"
@@ -200,6 +205,9 @@ def load_model_config(model_config_path: str) -> Dict[str, Any]:
     # which dumps the template content) can find the file again
     # without it having to be passed through every helper signature.
     config['_model_config_path'] = os.path.abspath(model_config_path)
+    # Working directory the config's relative paths resolve from (see above);
+    # generate_config_for_eval regenerates the inputs from there.
+    config['_model_config_cwd'] = config_cwd or os.path.abspath(config_dir)
     # Host model named in the template: "summa-mizuroute" = SUMMA with internally
     # coupled mizuRoute. Handled as "summa" plus mizuroute_config_path; the
     # template's name is kept in hostmodel_label for the reports.
@@ -477,7 +485,8 @@ def generate_config_for_eval(
     # config with cwd set to its directory.  Output still goes to the
     # (absolute) eval_dir via dir2save_input_files, so cwd doesn't affect it.
     _mcp = model_config.get('_model_config_path')
-    _cfg_dir = os.path.dirname(os.path.abspath(_mcp)) if _mcp else None
+    _cfg_dir = (model_config.get('_model_config_cwd')
+                or (os.path.dirname(os.path.abspath(_mcp)) if _mcp else None))
     _old_cwd = os.getcwd()
     try:
         if _cfg_dir and os.path.isdir(_cfg_dir):
