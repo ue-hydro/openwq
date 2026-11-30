@@ -533,6 +533,19 @@ climate_dependency = False
 #   True  → that number of knobs × number of species (per-species calibration).
 species_dependency = True
 
+# Calibration knobs per land-cover class? Each unit's load is
+#   Σ_class area(unit, class) × export coefficient(class)
+# so one multiplier per class lets the calibration change the SPATIAL pattern
+# of the loads (e.g. cropland vs forest), not only their basin-wide level and
+# season. The multipliers are applied when the loads are generated, from the
+# cached land-cover areas of this run (works for every lulc_source).
+#   False   → no per-class knobs (the knobs above only)
+#   True    → one knob per class covering >= 1 % of the basin's land area or of
+#             its default load (classes with a zero coefficient are skipped)
+#   [11, 120, 130] → one knob per listed class code (native codes of lulc_source)
+# (× number of species when species_dependency = True)
+lulc_class_dependency = False
+
 # Basin shapefile — defines the spatial extent and sub-catchment boundaries.
 #  ⚠ mapping_key is the SPATIAL ID that links everything together. openWQ uses it
 #    to map the water-quality results onto the host model's spatial discretization,
@@ -1052,6 +1065,10 @@ if generate_report:
                 "climate_dependency": climate_dependency,
                 "species_dependency": species_dependency,
             }
+            try:
+                _ss_lulc_detail["class_dependency"] = lulc_class_dependency
+            except NameError:
+                pass
     except NameError:
         pass
 

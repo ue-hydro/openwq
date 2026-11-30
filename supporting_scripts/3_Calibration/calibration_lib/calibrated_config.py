@@ -88,6 +88,18 @@ def build_config_run_text(template_path: str, calibration_dir: str, run_script_p
             var = _GEN_TIME_PARAMS.get(str(key))
             if var and p.get("name") in best_params:
                 gen_lines.append(f"{var} = {float(best_params[p['name']])!r}")
+    # per-land-cover-class export coefficients → the full calibrated table in
+    # the template's custom-coefficient setting (lulc_class_coeffs.py)
+    class_lines = []
+    try:
+        try:
+            from . import lulc_class_coeffs
+        except ImportError:
+            import lulc_class_coeffs
+        class_lines = lulc_class_coeffs.config_lines(
+            model_config, parameter_definitions, best_params)
+    except Exception as exc:
+        logger.warning(f"Calibrated per-class LULC coefficients not written: {exc}")
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     block = [
         "",
@@ -112,6 +124,10 @@ def build_config_run_text(template_path: str, calibration_dir: str, run_script_p
     if gen_lines:
         block.append("# generation-time calibrated values (climate response of the loads)")
         block.extend(gen_lines)
+    if class_lines:
+        block.append("# generation-time calibrated values (export coefficient per land-cover "
+                     "class, kg/ha/yr)")
+        block.extend(class_lines)
     block.append("")
     block_txt = "\n".join(block) + "\n"
     lines = text.split("\n")

@@ -605,17 +605,25 @@ def make_ss_copernicus_param(
     dynamic: bool = False,
     description: str = ""
 ) -> Dict:
-    """Build a Copernicus LULC export coefficient parameter entry."""
+    """Build a per-land-cover-class export-coefficient parameter (based_on_lulc
+    loads, any LULC source).
+
+    The value MULTIPLIES the class's export coefficient(s) (species "all" = every
+    species of the class).  It is a generation-time parameter: each evaluation
+    bakes the scaled coefficient table into the template's custom-coefficient
+    setting and regenerates the loads from the cached LULC areas (see
+    lulc_class_coeffs.py) — the SS JSON is summed per unit, so a class cannot be
+    edited in it afterwards."""
     return {
         "name": name,
         "file_type": "ss_copernicus_dynamic" if dynamic else "ss_copernicus_static",
-        "path": {"lulc_class": lulc_class, "species": species},
+        "path": {"lulc_class": lulc_class, "species": species, "mode": "multiplier"},
         "initial": initial,
         "bounds": bounds,
-        "transform": "linear",
-        "units": "kg/ha/yr",
+        "transform": "log",
+        "units": "multiplier",
         "description": description,
-        "source": "user-defined",
+        "source": "auto-extracted",
     }
 
 
@@ -1171,6 +1179,21 @@ def extract_all_module_parameters(
                             if sp not in seen_species:
                                 seen_species.add(sp)
                                 ss_params.extend(_ss_params_for(sp))
+
+        # Per-land-cover-class export coefficients (lulc_class_dependency):
+        # one multiplier per class, applied at generation time so each unit's
+        # load follows its own class areas (spatial pattern), on top of the
+        # basin-wide / seasonal knobs above.
+        try:
+            from . import lulc_class_coeffs
+        except ImportError:  # imported as a plain module
+            import lulc_class_coeffs
+        try:
+            ss_params.extend(lulc_class_coeffs.build_class_params(
+                model_config, ss_load_species=ss_load_species,
+                make_param=make_ss_copernicus_param))
+        except Exception as _exc:
+            logger.warning(f"Per-class LULC coefficient knobs not built: {_exc}")
 
         # Climate response params: only when the loads are dynamic AND climate
         # dependent. With static loads the generator never applies the climate

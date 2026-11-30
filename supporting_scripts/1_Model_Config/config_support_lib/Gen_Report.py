@@ -2662,6 +2662,13 @@ analyses (<code>supporting_scripts/4_Scenarios/scenario_config_template.py</code
                                  f'{"yes" if _d.get("climate_dependency") else "no"}</span></td></tr>')
                     H.append(f'<tr><td>Species Dependency</td><td><span class="badge badge-secondary">'
                              f'{"per species" if _d.get("species_dependency", True) else "shared (all species)"}</span></td></tr>')
+                    _cd = _d.get("class_dependency", False)
+                    _cd_txt = ("no" if _cd is None or _cd is False else
+                               "classes &ge; 1% of area or load" if _cd is True else
+                               "classes " + ", ".join(str(c) for c in (
+                                   _cd if isinstance(_cd, (list, tuple, set)) else [_cd])))
+                    H.append(f'<tr><td>Per-Class Calibration</td><td><span class="badge badge-secondary">'
+                             f'{_cd_txt}</span></td></tr>')
                 elif seasonal_loads_method:
                     H.append(f'<tr><td>Seasonal Distribution</td><td>'
                              f'<span class="badge badge-secondary">'

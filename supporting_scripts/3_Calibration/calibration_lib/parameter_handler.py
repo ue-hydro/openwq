@@ -271,6 +271,24 @@ class ParameterHandler:
                 continue
             overrides[cfg_key] = int(round(raw)) if vtype == "int" else raw
 
+        # Per-land-cover-class export coefficients (file_type
+        # ss_copernicus_static/_dynamic): the SS JSON is summed per unit, so
+        # each class's coefficient is baked into the template's
+        # custom-coefficient table and the loads are regenerated from the
+        # cached LULC areas (see lulc_class_coeffs.py).
+        try:
+            from . import lulc_class_coeffs
+        except ImportError:
+            import lulc_class_coeffs
+        if any(p.get("file_type") in lulc_class_coeffs.FILE_TYPES
+               for p in parameters):
+            if getattr(self, "_lulc_base_coeffs", None) is None:
+                self._lulc_base_coeffs = lulc_class_coeffs.effective_coefficients(
+                    self.model_config)
+            overrides.update(lulc_class_coeffs.eval_overrides(
+                self.model_config, parameters, values,
+                base=self._lulc_base_coeffs))
+
         if not overrides:
             return self.model_config
 
@@ -505,8 +523,13 @@ class ParameterHandler:
             elif file_type == "lateral_exchange_json":
                 self._apply_lateral_exchange_param(eval_dir, path, value)
             elif file_type in ("ss_copernicus_static", "ss_copernicus_dynamic"):
-                initial = param.get("initial", None)
-                self._apply_ss_copernicus_coeff(eval_dir, path, value, initial_value=initial)
+                # Generation-time parameter: per-land-cover-class export
+                # coefficients are baked into the eval config's coefficient
+                # table at setup_working_directory() time (_build_eval_config),
+                # because the SS JSON holds per-unit sums with no class.
+                logger.debug(
+                    f"{file_type} param '{param['name']}' is applied at "
+                    f"generation time; skipping post-hoc edit.")
             elif file_type in ("ss_climate", "ss_climate_param"):
                 # Generation-time parameter: the dynamic SS climate-response
                 # params reshape the monthly load distribution — they
@@ -1945,120 +1968,6 @@ class ParameterHandler:
             f.writelines(scaled_lines)
 
         logger.debug(f"Scaled loads in {csv_file} by factor {scale_factor}")
-
-    # =========================================================================
-    # Source/Sink: Copernicus LULC Coefficients
-    # =========================================================================
-
-    def _apply_ss_copernicus_coeff(self,
-                                   eval_dir: Path,
-                                   path: Dict,
-                                   value: float,
-                                   initial_value: float = None) -> None:
-        """
-        Modify Copernicus LULC export coefficients in the SS JSON.
-
-        The SS JSON has numbered entries, each with:
-          - CHEMICAL_NAME: species name (e.g., "NH4_N", "TN", "TP")
-          - DATA: dict of rows, each row is a list:
-            [year, month, day, hour, "all", "all", lulc_idx, seg_id, subreach, load, "discrete"]
-
-        The 'value' parameter is the NEW export coefficient. We compute a scale
-        factor relative to the initial coefficient and apply it to all matching
-        load entries.
-
-        Parameters
-        ----------
-        eval_dir : Path
-            Evaluation directory (with freshly-copied SS JSON)
-        path : Dict
-            {"lulc_class": int, "species": str}
-            - lulc_class: LULC index used in the DATA arrays (position 6)
-            - species: species name to match against CHEMICAL_NAME
-              Use "TN"/"TP" to match aggregate species, or specific names
-              like "NH4_N", "NO3_N" to match individual species.
-        value : float
-            New export coefficient value
-        initial_value : float, optional
-            Initial (baseline) export coefficient. If provided, the scale
-            factor = value / initial_value is applied to all matching loads.
-            If None, 'value' is treated as a direct scale factor.
-        """
-        lulc_class = path.get("lulc_class")
-        species = path.get("species")
-
-        # Compute scale factor
-        if initial_value is not None and initial_value > 0:
-            scale_factor = value / initial_value
-        else:
-            scale_factor = value
-
-        # Find SS JSON
-        ss_files = list((eval_dir / "openwq_in").glob("openWQ_SS_*copernicus*.json"))
-        if not ss_files:
-            ss_files = list((eval_dir / "openwq_in").glob("openWQ_SS_*.json"))
-        if not ss_files:
-            logger.warning("SS JSON not found for Copernicus coefficient modification")
-            return
-
-        ss_file = ss_files[0]
-        data, header = self._read_json_with_header(ss_file)
-
-        # Also load original (unmodified) SS from test_case_dir for base loads
-        orig_data = None
-        if self.test_case_dir is not None:
-            original_ss = self.test_case_dir / "openwq_in" / ss_file.name
-            if original_ss.exists() and original_ss != ss_file:
-                orig_data, _ = self._read_json_with_header(original_ss)
-
-        modified = False
-        n_modified = 0
-
-        for key, entry in data.items():
-            if key == "METADATA" or not isinstance(entry, dict):
-                continue
-
-            chem_name = entry.get("CHEMICAL_NAME", "")
-
-            # Match species: exact match, or "TN" matches N-species, "TP" matches P-species
-            if not self._ss_species_match(chem_name, species):
-                continue
-
-            if "DATA" not in entry:
-                continue
-
-            # Get original entry's DATA for base load values
-            orig_entry_data = None
-            if orig_data and key in orig_data and "DATA" in orig_data[key]:
-                orig_entry_data = orig_data[key]["DATA"]
-
-            for row_key, row in entry["DATA"].items():
-                if not isinstance(row, list) or len(row) < 10:
-                    continue
-
-                # Check LULC class at position 6
-                row_lulc = row[6]
-                if row_lulc != lulc_class and str(row_lulc) != str(lulc_class):
-                    continue
-
-                # Get original base load value
-                if orig_entry_data and row_key in orig_entry_data:
-                    orig_row = orig_entry_data[row_key]
-                    base_load = orig_row[9] if isinstance(orig_row, list) and len(orig_row) > 9 else row[9]
-                else:
-                    base_load = row[9]
-
-                # Apply scale factor to base load
-                row[9] = base_load * scale_factor
-                n_modified += 1
-                modified = True
-
-        if modified:
-            self._write_json_with_header(ss_file, data, header)
-            logger.debug(f"Modified {n_modified} SS load entries for LULC={lulc_class}, species={species} "
-                        f"(scale_factor={scale_factor:.4f})")
-        else:
-            logger.warning(f"Could not find SS entries for LULC={lulc_class}, species={species}")
 
     @staticmethod
     def _ss_species_match(chem_name: str, target_species: str) -> bool:
