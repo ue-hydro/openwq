@@ -3660,6 +3660,9 @@ analyses (<code>supporting_scripts/4_Scenarios/scenario_config_template.py</code
         if observation_compartments:
             _obs_plot_param += (
                 f'    observation_compartments={repr(observation_compartments)},\n')
+        # Overlay only the observations inside the simulated period (None = all)
+        if _obs_plot_param:
+            _obs_plot_param += '    observation_period="simulation",\n'
         # Coupled SUMMA + mizuRoute: tell the plot driver which outputs are
         # river-based so they are joined (and stations matched) to reaches
         _river_cmps_param = (

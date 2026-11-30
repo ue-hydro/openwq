@@ -120,6 +120,7 @@ _result = h5_plib.Plot_h5_driver(
     # 6) observation data (optional) — GRQA clipped dir or user CSV
     # observation_dir='/path/to/openwq_in/obs_clipped_data',
     # observation_csv='/path/to/user_observations.csv',
+    # observation_period="simulation",  # overlay only the observations inside the simulated period (None = all)
     )
 
 if _result:

@@ -3991,7 +3991,8 @@ def _build_run_best_section(
         _obs_lines = ""
         if os.path.isfile(_cal_obs_csv):
             _obs_lines = (f"    observation_calibration_csv=r'{os.path.abspath(_cal_obs_csv)}',\n"
-                          f"    observation_compartments={json.dumps(_obs_comps)},\n")
+                          f"    observation_compartments={json.dumps(_obs_comps)},\n"
+                          "    observation_period='simulation',   # None = every observation date\n")
         if _basin_key:
             _obs_lines += f"    basin_mapping_key='{_basin_key}',\n"
         # discover available compartments + species from the output filenames

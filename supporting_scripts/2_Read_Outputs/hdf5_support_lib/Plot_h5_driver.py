@@ -254,6 +254,63 @@ def _load_calibration_observations(csv_path):
     return obs_by_species or None
 
 
+def _clip_observations_to_period(observation_data, plots, observation_period):
+    """Keep only the observations inside a time window.
+
+    ``observation_period`` = "simulation" (the window is the first to the
+    last day of the model time series, i.e. the 'lines' traces of ``plots``)
+    or a (start, end) pair of dates. Both ends are whole days (an observation
+    taken on the last simulated day is kept). Stations left with no
+    observation in the window are dropped; returns None if nothing is left.
+    ``observation_data`` is {plot_id: [{'x', 'y', 'station_id',
+    'feature_id'}, ...]} as built by Plot_h5_driver."""
+    if isinstance(observation_period, str):
+        if observation_period.strip().lower() != "simulation":
+            raise ValueError(f"observation_period must be None, 'simulation' or "
+                             f"(start, end); got {observation_period!r}")
+        t0 = t1 = None
+        for p in plots:
+            for t in p.get('traces', []):
+                if t.get('mode') != 'lines' or not t.get('x'):
+                    continue
+                dts = pd.to_datetime(pd.Series(t['x']), errors='coerce').dropna()
+                if dts.empty:
+                    continue
+                lo, hi = dts.min(), dts.max()
+                t0 = lo if t0 is None or lo < t0 else t0
+                t1 = hi if t1 is None or hi > t1 else t1
+        if t0 is None:
+            print("  observation_period='simulation': no model time series "
+                  "found — observations not clipped.")
+            return observation_data
+        _what = "simulated period"
+    else:
+        t0, t1 = (pd.to_datetime(v) for v in observation_period)
+        _what = "observation_period"
+    t0 = pd.Timestamp(t0).normalize()
+    t_end = pd.Timestamp(t1).normalize() + pd.Timedelta(days=1)   # whole last day
+    out, n_all, n_kept, stations = {}, 0, 0, set()
+    for pid, obs_list in observation_data.items():
+        kept = []
+        for od in obs_list:
+            dts = pd.to_datetime(pd.Series(od.get('x', [])), errors='coerce')
+            mask = ((dts >= t0) & (dts < t_end)).to_numpy()
+            n_all += len(mask)
+            if not mask.any():
+                continue
+            n_kept += int(mask.sum())
+            stations.add(od.get('station_id'))
+            kept.append({**od,
+                         'x': [x for x, k in zip(od['x'], mask) if k],
+                         'y': [y for y, k in zip(od['y'], mask) if k]})
+        if kept:
+            out[pid] = kept
+    print(f"  Observations clipped to the {_what} {t0.date()} → "
+          f"{(t_end - pd.Timedelta(days=1)).date()}: {n_kept} of {n_all} "
+          f"record(s) kept, {len(stations)} station(s).")
+    return out or None
+
+
 def _render_static_matrices(plots, openwq_results, mapping_key_values,
                             observation_data, basin_geojson, basin_mapping_key,
                             out_dir, feature_label, separator, extract_features,
@@ -2552,6 +2609,7 @@ def Plot_h5_driver(what2map=None,
                    observation_csv=None,
                    observation_compartments=None,
                    observation_calibration_csv=None,
+                   observation_period=None,
                    separator=' | ',
                    config_template_path=None,
                    static_matrix_dir=None,
@@ -2616,6 +2674,13 @@ def Plot_h5_driver(what2map=None,
     separator : str
         Separator between compartment and species names in plot titles.
         Default is ' | '. Examples: ' | ', ' - ', ' :: '.
+    observation_period : None, "simulation" or (start, end)
+        Which observations to overlay (interactive report AND static
+        matrices). None (default) overlays every observation of the matched
+        stations, whatever its date. "simulation" keeps only the observations
+        inside the simulated period (first to last day of the model time
+        series), so the time axis spans the run instead of the whole
+        observation record. A (start, end) pair of dates keeps that window.
 
     Returns
     -------
@@ -3487,6 +3552,12 @@ def Plot_h5_driver(what2map=None,
     elif (observation_dir or observation_csv) and not _primary_geojson:
         print("  WARNING: Observation data provided but no shapefile "
               "loaded — cannot match stations to features.")
+
+    # Optional: keep only the observations inside the simulated period (or a
+    # given window) — applies to the interactive report and the static matrices
+    if _observation_data and observation_period is not None:
+        _observation_data = _clip_observations_to_period(
+            _observation_data, plots, observation_period)
 
     # Determine the map key for the geojson features.
     # CRITICAL: must match the key for the INTERACTIVE layer:
