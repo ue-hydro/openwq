@@ -1405,6 +1405,7 @@ def Gen_Input_Driver(
             temp_q10=ss_climate_temp_q10 if ss_climate_data else 2.0,
             temp_reference_c=ss_climate_temp_reference_c if ss_climate_data else 15.0,
             lulc_sources=_lulc_sources,
+            lulc_raster_pixel_area=kwargs.get("lulc_raster_pixel_area", "nominal"),
         )
     elif ss_method == "based_on_lulc" and _clim_timeseries:
 
@@ -1503,6 +1504,7 @@ def Gen_Input_Driver(
             subannual_climate_data=_subannual_climate,
             subannual_unit=_subannual_unit,
             lulc_sources=_lulc_sources,
+            lulc_raster_pixel_area=kwargs.get("lulc_raster_pixel_area", "nominal"),
         )
 
     elif (ss_method == "none"):

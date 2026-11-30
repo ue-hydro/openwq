@@ -264,10 +264,19 @@ def set_ss_from_csv(
 # (NetCDF format) for each polygon in a shapefile representing HRUs.
 
 
+def _check_pixel_area(pixel_area):
+    """Validate the model-config key lulc_raster_pixel_area ("nominal" | "true")."""
+    v = "nominal" if pixel_area is None else str(pixel_area).strip().lower()
+    if v not in ("nominal", "true"):
+        raise ValueError(f"lulc_raster_pixel_area must be 'nominal' or 'true'; "
+                         f"got {pixel_area!r}")
+    return v
+
+
 class OptimizedLULCAnalyzer:
     """Optimized analyzer for land use/land cover in hydrological response units."""
 
-    def __init__(self, shapefile_info, output_dir='output'):
+    def __init__(self, shapefile_info, output_dir='output', pixel_area='nominal'):
         """
         Initialize the LULC analyzer.
 
@@ -279,7 +288,12 @@ class OptimizedLULCAnalyzer:
             - 'mapping_key': Column name for HRU/basin ID (REQUIRED - must exist in shapefile)
         output_dir : str
             Directory to save output files
+        pixel_area : str
+            Pixel-area method of local rasters (model-config key
+            lulc_raster_pixel_area): "nominal" (default, original method) or
+            "true" (ground area of each pixel + exact polygon mask).
         """
+        self.pixel_area = _check_pixel_area(pixel_area)
         self.shapefile_info = shapefile_info
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(exist_ok=True)
@@ -527,7 +541,15 @@ class OptimizedLULCAnalyzer:
         Returns:
         --------
         pd.DataFrame : Results with areas per HRU and LC class
+
+        The pixel-area method follows the model-config key
+        ``lulc_raster_pixel_area`` (``self.pixel_area``): "nominal" (default) is
+        the original method, kept unchanged so existing setups reproduce;
+        "true" uses the ground area of each pixel and the exact polygon mask.
         """
+        if self.pixel_area != "true":
+            return self._calculate_lulc_areas_nominal(raster_path)
+
         year = self._extract_year(raster_path)
         print(f"  → Calculating LULC areas for {len(self.gdf)} HRUs (year {year})...")
 
@@ -547,7 +569,7 @@ class OptimizedLULCAnalyzer:
                 gdf_reprojected = self.gdf
             print(" ✓")
 
-            # Pixel area.  A lat/lon raster (e.g. ESA-CCI) has pixels whose
+            # Pixel area (lulc_raster_pixel_area = "true").  A lat/lon raster (e.g. ESA-CCI) has pixels whose
             # ground area shrinks with latitude (~cos(lat)), so the area is
             # computed per raster ROW on the CRS ellipsoid.  A projected raster
             # keeps the constant cell area from its transform.
@@ -632,6 +654,102 @@ class OptimizedLULCAnalyzer:
                             'Area_ha': area_ha,
                             'Area_km2': area_km2,
                             'Area_method': area_method
+                        })
+
+                except Exception as e:
+                    print(f"\n    ⚠ Warning: Error processing HRU {hru_id}: {e}")
+                    continue
+
+            print(f" ✓ ({len(gdf_reprojected)} HRUs processed)")
+
+        return pd.DataFrame(results)
+
+    def _calculate_lulc_areas_nominal(self, raster_path):
+        """
+        LULC areas per HRU with the ORIGINAL method (lulc_raster_pixel_area =
+        "nominal", the default): every pixel counts as the raster's nominal cell
+        (``_get_pixel_area_m2``: 300 m x 300 m for a lat/lon raster such as
+        ESA-CCI), and crop-window pixels outside the HRU polygon take the fill
+        value (0 when the raster declares no nodata) and are counted as class 0
+        (no load).  Unchanged code, so setups made with it reproduce exactly.
+        """
+        year = self._extract_year(raster_path)
+        print(f"  → Calculating LULC areas for {len(self.gdf)} HRUs (year {year})...")
+
+        # Open raster
+        with rasterio.open(raster_path) as src:
+            raster_crs = src.crs
+            transform = src.transform
+
+            # Reproject shapefile to match raster
+            print(f"    • Reprojecting HRUs to raster CRS...", end='', flush=True)
+            if self.gdf.crs is not None and raster_crs is not None:
+                gdf_reprojected = self.gdf.to_crs(raster_crs)
+            else:
+                # CRS not available (e.g., old PROJ database can't resolve EPSG codes)
+                # Assume both are in WGS84/EPSG:4326 and skip reprojection
+                print(" (skipping — CRS not set, assuming WGS84)", end='', flush=True)
+                gdf_reprojected = self.gdf
+            print(" ✓")
+
+            # Get pixel size in meters
+            pixel_area_m2 = self._get_pixel_area_m2(src)
+            print(f"    • Pixel area: {pixel_area_m2:.2f} m²")
+
+            results = []
+
+            # Process each HRU
+            print(f"    • Processing HRUs: ", end='', flush=True)
+            for idx, row in gdf_reprojected.iterrows():
+                # Get HRU ID using the specified column
+                hru_id = row.get(self.shp_hru_id_column, idx)
+
+                # Show progress every 10 HRUs
+                if (idx + 1) % 10 == 0:
+                    print(f"{idx + 1}", end='', flush=True)
+                    if (idx + 1) % 50 == 0:
+                        print(f"/{len(gdf_reprojected)}", end='', flush=True)
+                    print("...", end='', flush=True)
+
+                # Mask raster with polygon
+                try:
+                    out_image, out_transform = rasterio_mask(
+                        src,
+                        [row.geometry],
+                        crop=True,
+                        nodata=src.nodata
+                    )
+
+                    # Get land cover values
+                    lc_values = out_image[0]
+
+                    # Remove nodata values
+                    if src.nodata is not None:
+                        lc_values = lc_values[lc_values != src.nodata]
+
+                    # Remove NaN
+                    lc_values = lc_values[~np.isnan(lc_values)]
+
+                    if len(lc_values) == 0:
+                        continue
+
+                    # Count pixels per class
+                    unique, counts = np.unique(lc_values, return_counts=True)
+
+                    # Calculate areas
+                    for lc_class, count in zip(unique, counts):
+                        area_m2 = count * pixel_area_m2
+                        area_ha = area_m2 / 10_000
+                        area_km2 = area_m2 / 1_000_000
+
+                        results.append({
+                            self.shp_hru_id_column: hru_id,
+                            'Year': year,
+                            'LC_Class': int(lc_class),
+                            'Pixel_Count': int(count),
+                            'Area_m2': area_m2,
+                            'Area_ha': area_ha,
+                            'Area_km2': area_km2
                         })
 
                 except Exception as e:
@@ -1220,10 +1338,15 @@ def calc_copernicus_lulc(
         recursive: bool = False,
         file_pattern: str = 'ESACCI-LC-*.nc',
         lulc_sources: Optional[List[str]] = None,
+        lulc_raster_pixel_area: str = "nominal",
 ):
     """
     Process Copernicus LULC NetCDF files from a local directory **or** auto-download
     from the Copernicus Climate Data Store (CDS).
+
+    ``lulc_raster_pixel_area`` (model-config key): pixel-area method of the
+    local raster path — "nominal" (default, original method) or "true"
+    (ground area of each pixel + exact polygon mask). See OptimizedLULCAnalyzer.
 
     Parameters:
     -----------
@@ -1339,22 +1462,28 @@ def calc_copernicus_lulc(
         except Exception:
             pass
 
-    # ── Area-method check (local raster path only): caches written before the
-    # true pixel areas counted every lat/lon pixel as 300 m x 300 m (too large
-    # away from the equator, ~1/cos(lat)) and counted crop-window pixels outside
-    # the unit polygon as class 0. Such caches have neither a 'Source' column
-    # (the GEE / vector engines write one; their areas were always exact) nor
-    # an 'Area_method' column → recompute them.
+    # ── Area-method check (local raster path only; model-config key
+    # lulc_raster_pixel_area). A cache made with the "nominal" method (every
+    # lat/lon pixel 300 m x 300 m, crop-window pixels outside the unit polygon
+    # counted as class 0) has no 'Area_method' column; one made with "true"
+    # areas has it. Recompute only when the cache's method differs from the
+    # requested one, so "nominal" setups keep reusing their caches unchanged.
+    # Engine caches (GEE / vector) carry a 'Source' column; their areas are
+    # always exact and do not depend on this setting.
+    _pixel_area = _check_pixel_area(lulc_raster_pixel_area)
     if _areas_csv.is_file():
         try:
             _hdr = list(pd.read_csv(_areas_csv, nrows=0).columns)
-            if "Source" not in _hdr and "Area_method" not in _hdr:
-                print("\n  ↻ Cached LULC areas were computed with a fixed 300 m x "
-                      "300 m pixel area — recomputing with the true pixel areas.")
-                try:
-                    _areas_csv.unlink()
-                except OSError:
-                    pass
+            if "Source" not in _hdr:
+                _cache_method = "true" if "Area_method" in _hdr else "nominal"
+                if _cache_method != _pixel_area:
+                    print(f"\n  ↻ Cached LULC areas were computed with "
+                          f"lulc_raster_pixel_area = '{_cache_method}' but the "
+                          f"config asks for '{_pixel_area}' — recomputing.")
+                    try:
+                        _areas_csv.unlink()
+                    except OSError:
+                        pass
         except Exception:
             pass
 
@@ -1675,7 +1804,8 @@ def calc_copernicus_lulc(
 
     analyzer = OptimizedLULCAnalyzer(
         ss_method_copernicus_basins_hrus,
-        output_dir=str(ss_output_dir)
+        output_dir=str(ss_output_dir),
+        pixel_area=_pixel_area
     )
 
     # Process files and create clipped rasters
@@ -1855,7 +1985,8 @@ def set_ss_from_copernicus_lulc(
         ss_method_copernicus_period: List[Union[int, float]],
         recursive: bool = False,
         file_pattern: str = 'ESACCI-LC-*.nc',
-        lulc_sources: Optional[List[str]] = None
+        lulc_sources: Optional[List[str]] = None,
+        lulc_raster_pixel_area: str = "nominal"
 ):
     """
     Main function to set source/sink from Copernicus LULC data.
@@ -1890,7 +2021,8 @@ def set_ss_from_copernicus_lulc(
         ss_method_copernicus_period=ss_method_copernicus_period,
         recursive=recursive,
         file_pattern=file_pattern,
-        lulc_sources=lulc_sources
+        lulc_sources=lulc_sources,
+        lulc_raster_pixel_area=lulc_raster_pixel_area
     )
 
     return results, summaries, rasters
@@ -2767,6 +2899,7 @@ def set_ss_climate_adjusted_export_coefficients(
         subannual_climate_data: Optional[Dict[int, Dict[str, List]]] = None,
         subannual_unit: str = "hour",
         lulc_sources: Optional[List[str]] = None,
+        lulc_raster_pixel_area: str = "nominal",
         # Layer of the compartment that receives the load: "all" (every layer;
         # OpenWQ adds the row value to EACH cell it names, so every layer gets
         # the full load) or a layer number, e.g. 1 = top soil layer.
@@ -2853,7 +2986,8 @@ def set_ss_climate_adjusted_export_coefficients(
         ss_method_copernicus_period=ss_method_copernicus_period,
         recursive=recursive,
         file_pattern=file_pattern,
-        lulc_sources=lulc_sources
+        lulc_sources=lulc_sources,
+        lulc_raster_pixel_area=lulc_raster_pixel_area
     )
 
     # Step 2: Determine export coefficients (per-source for engine selections;
@@ -3537,6 +3671,7 @@ def set_ss_from_copernicus_lulc_with_loads(
         temp_q10: float = 2.0,
         temp_reference_c: float = 15.0,
         lulc_sources: Optional[List[str]] = None,
+        lulc_raster_pixel_area: str = "nominal",
         # Layer of the compartment that receives the load: "all" (every layer;
         # OpenWQ adds the row value to EACH cell it names, so every layer gets
         # the full load) or a layer number, e.g. 1 = top soil layer.
@@ -3609,7 +3744,8 @@ def set_ss_from_copernicus_lulc_with_loads(
         ss_method_copernicus_period=ss_method_copernicus_period,
         recursive=recursive,
         file_pattern=file_pattern,
-        lulc_sources=lulc_sources
+        lulc_sources=lulc_sources,
+        lulc_raster_pixel_area=lulc_raster_pixel_area
     )
 
     # Determine which coefficients to use (pass the classes actually present so

@@ -1346,6 +1346,8 @@ def regenerate_lulc_cache(model_config: Dict[str, Any],
             recursive=False,
             file_pattern='ESACCI-LC-*.nc',
             lulc_sources=_lulc_sources,
+            lulc_raster_pixel_area=model_config.get(
+                "lulc_raster_pixel_area", "nominal"),
         )
     except Exception as exc:
         _log(f"LULC recompute failed: {exc}")

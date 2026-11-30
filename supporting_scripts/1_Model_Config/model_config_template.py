@@ -502,6 +502,19 @@ ss_method_csv_config = [
 #   no Earth Engine at all, so they need none of this setup.
 lulc_source = "copernicus"
 
+# Pixel area for "copernicus" (local ESA-CCI lat/lon raster) — ignored by the
+# Earth Engine and vector sources, whose areas are always exact:
+#   "nominal" → every pixel counts as 300 m x 300 m, and pixels of the crop window
+#               that fall outside the unit polygon are counted as class 0 (no
+#               load). The original method: keeps the loads of existing setups.
+#   "true"    → each pixel's ground area, per raster row on the ellipsoid (it
+#               shrinks with latitude, ~cos(lat): about -19 % at 40°N, -47 % at
+#               60°N vs nominal), and only pixels inside the unit polygon. Unit
+#               class areas then sum to the polygon areas. For new setups, and for
+#               hosts whose units are grid cells (e.g. LISFLOOD).
+# Changing it recomputes the cached land-cover areas on the next run.
+lulc_raster_pixel_area = "nominal"
+
 # How the loads behave over time:
 #   "static"  → one constant annual export coefficient per LULC class.
 #   "dynamic" → the load varies within the year (set the shape below; climate
