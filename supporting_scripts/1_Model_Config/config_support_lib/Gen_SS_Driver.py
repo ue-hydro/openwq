@@ -547,9 +547,19 @@ class OptimizedLULCAnalyzer:
                 gdf_reprojected = self.gdf
             print(" ✓")
 
-            # Get pixel size in meters
-            pixel_area_m2 = self._get_pixel_area_m2(src)
-            print(f"    • Pixel area: {pixel_area_m2:.2f} m²")
+            # Pixel area.  A lat/lon raster (e.g. ESA-CCI) has pixels whose
+            # ground area shrinks with latitude (~cos(lat)), so the area is
+            # computed per raster ROW on the CRS ellipsoid.  A projected raster
+            # keeps the constant cell area from its transform.
+            geographic = raster_crs is None or raster_crs.is_geographic
+            if geographic:
+                pixel_area_m2 = None
+                area_method = "ellipsoid_rows"
+                print("    • Pixel area: per raster row on the ellipsoid (lat/lon raster)")
+            else:
+                pixel_area_m2 = self._get_pixel_area_m2(src)
+                area_method = "projected_cell"
+                print(f"    • Pixel area: {pixel_area_m2:.2f} m²")
 
             results = []
 
@@ -566,34 +576,50 @@ class OptimizedLULCAnalyzer:
                         print(f"/{len(gdf_reprojected)}", end='', flush=True)
                     print("...", end='', flush=True)
 
-                # Mask raster with polygon
+                # Mask raster with polygon.  filled=False keeps the polygon
+                # mask separate from the class values: pixels of the crop
+                # window that lie OUTSIDE the polygon are excluded even when
+                # the raster declares no nodata value (they would otherwise
+                # be filled with 0 and counted as class 0).
                 try:
                     out_image, out_transform = rasterio_mask(
                         src,
                         [row.geometry],
                         crop=True,
-                        nodata=src.nodata
+                        nodata=src.nodata,
+                        filled=False
                     )
 
-                    # Get land cover values
-                    lc_values = out_image[0]
+                    band = out_image[0]
+                    lc_all = np.ma.getdata(band)
+                    valid = ~np.ma.getmaskarray(band)      # inside the polygon
 
                     # Remove nodata values
                     if src.nodata is not None:
-                        lc_values = lc_values[lc_values != src.nodata]
+                        valid &= lc_all != src.nodata
 
                     # Remove NaN
-                    lc_values = lc_values[~np.isnan(lc_values)]
+                    if np.issubdtype(lc_all.dtype, np.floating):
+                        valid &= ~np.isnan(lc_all)
 
-                    if len(lc_values) == 0:
+                    if not valid.any():
                         continue
 
-                    # Count pixels per class
-                    unique, counts = np.unique(lc_values, return_counts=True)
+                    # Count pixels and sum their areas per class
+                    unique, inverse, counts = np.unique(
+                        lc_all[valid], return_inverse=True, return_counts=True)
+                    if geographic:
+                        row_area = self._row_pixel_areas_m2(
+                            out_transform, lc_all.shape[0], raster_crs)
+                        pix_area = np.broadcast_to(
+                            row_area[:, None], lc_all.shape)[valid]
+                        areas = np.bincount(inverse.ravel(), weights=pix_area,
+                                            minlength=len(unique))
+                    else:
+                        areas = counts * pixel_area_m2
 
-                    # Calculate areas
-                    for lc_class, count in zip(unique, counts):
-                        area_m2 = count * pixel_area_m2
+                    for lc_class, count, area_m2 in zip(unique, counts, areas):
+                        area_m2 = float(area_m2)
                         area_ha = area_m2 / 10_000
                         area_km2 = area_m2 / 1_000_000
 
@@ -604,7 +630,8 @@ class OptimizedLULCAnalyzer:
                             'Pixel_Count': int(count),
                             'Area_m2': area_m2,
                             'Area_ha': area_ha,
-                            'Area_km2': area_km2
+                            'Area_km2': area_km2,
+                            'Area_method': area_method
                         })
 
                 except Exception as e:
@@ -629,8 +656,9 @@ class OptimizedLULCAnalyzer:
         float : Pixel area in m²
         """
         if raster_src.crs is None or raster_src.crs.is_geographic:
-            # For geographic CRS (lat/lon) or unknown CRS, use approximate area
-            # Copernicus nominal resolution is 300m
+            # Lat/lon pixels have no single area: calculate_lulc_areas uses
+            # _row_pixel_areas_m2 (per raster row, on the ellipsoid) instead.
+            # This nominal value (ESA-CCI 300 m) is only a rough reference.
             return 300 * 300
         else:
             # For projected CRS, calculate from transform
@@ -638,6 +666,57 @@ class OptimizedLULCAnalyzer:
             pixel_width = abs(transform.a)
             pixel_height = abs(transform.e)
             return pixel_width * pixel_height
+
+    @staticmethod
+    def _row_pixel_areas_m2(transform, n_rows, crs=None):
+        """
+        Ground area (m²) of one pixel in each row of a lat/lon raster.
+
+        Exact area of an ellipsoidal quadrangle between two parallels:
+            A = (b² · Δλ / 2) · [q(φ_top) − q(φ_bottom)],
+            q(φ) = sinφ / (1 − e² sin²φ) + ln((1 + e sinφ) / (1 − e sinφ)) / (2e)
+        on the raster CRS ellipsoid (WGS84 when it cannot be read).
+
+        Parameters:
+        -----------
+        transform : affine.Affine
+            Raster (or crop window) transform, degrees.
+        n_rows : int
+            Number of rows.
+        crs : rasterio.crs.CRS, optional
+            Raster CRS (used for its ellipsoid).
+
+        Returns:
+        --------
+        np.ndarray : (n_rows,) pixel area per row in m²
+        """
+        a_m, inv_f = 6378137.0, 298.257223563          # WGS84
+        if crs is not None:
+            try:
+                from pyproj import CRS as _PCRS
+                _ell = _PCRS.from_wkt(crs.to_wkt()).ellipsoid
+                if _ell is not None and _ell.semi_major_metre:
+                    a_m = float(_ell.semi_major_metre)
+                    inv_f = float(_ell.inverse_flattening or 0.0)
+            except Exception:
+                pass
+        f = 1.0 / inv_f if inv_f else 0.0
+        b_m = a_m * (1.0 - f)
+        e2 = f * (2.0 - f)
+        e = np.sqrt(e2)
+
+        def _q(phi):
+            s = np.sin(phi)
+            if e == 0.0:                       # sphere
+                return 2.0 * s
+            return (s / (1.0 - e2 * s * s)
+                    + np.log((1.0 + e * s) / (1.0 - e * s)) / (2.0 * e))
+
+        rows = np.arange(n_rows, dtype=float)
+        lat_edge_a = np.radians(transform.f + rows * transform.e)
+        lat_edge_b = np.radians(transform.f + (rows + 1.0) * transform.e)
+        dlon = np.radians(abs(transform.a))
+        return np.abs(b_m * b_m * dlon / 2.0 * (_q(lat_edge_a) - _q(lat_edge_b)))
 
     def process_netcdf_files(self, netcdf_files, convert_to_tiff=True):
         """
@@ -1253,6 +1332,25 @@ def calc_copernicus_lulc(
                 print(f"\n  ↻ Cached LULC areas were built for source "
                       f"'{_cache_src}' but the current source is '{_cur_src}' — "
                       "recomputing for the new source.")
+                try:
+                    _areas_csv.unlink()
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    # ── Area-method check (local raster path only): caches written before the
+    # true pixel areas counted every lat/lon pixel as 300 m x 300 m (too large
+    # away from the equator, ~1/cos(lat)) and counted crop-window pixels outside
+    # the unit polygon as class 0. Such caches have neither a 'Source' column
+    # (the GEE / vector engines write one; their areas were always exact) nor
+    # an 'Area_method' column → recompute them.
+    if _areas_csv.is_file():
+        try:
+            _hdr = list(pd.read_csv(_areas_csv, nrows=0).columns)
+            if "Source" not in _hdr and "Area_method" not in _hdr:
+                print("\n  ↻ Cached LULC areas were computed with a fixed 300 m x "
+                      "300 m pixel area — recomputing with the true pixel areas.")
                 try:
                     _areas_csv.unlink()
                 except OSError:
