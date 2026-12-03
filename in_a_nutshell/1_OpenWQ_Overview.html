@@ -598,6 +598,17 @@
             .nav-hint { display: none; }
         }
     </style>
+
+    <style>
+        /* UE-hydro and University of Évora logos, side by side at the bottom right of a slide */
+        .logo-pair { position: absolute; bottom: 30px; right: 40px; display: flex; align-items: center; gap: 22px; }
+        .logo-pair .university-logo { position: static !important; }
+        .logo-pair .uehydro-logo { height: 46px; width: auto; opacity: 0.95; }
+        .logo-pair .logo-sep { width: 1px; height: 44px; background: rgba(255, 255, 255, 0.35); }
+        .slide.title-slide .logo-pair .uehydro-logo { height: 54px; }
+        .slide.section-slide .logo-pair .uehydro-logo { height: 42px; opacity: 0.85; filter: brightness(0) invert(1); }   /* white, like the UÉvora logo, on the coloured section slides */
+        @media print { .logo-pair img { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; } }
+    </style>
 </head>
 <body>
     <div class="presentation" id="presentation">
@@ -612,7 +623,7 @@
             </div>
             <div class="author reveal-author">Diogo Costa</div>
             <div class="affiliation reveal-affiliation">University of Évora, Portugal</div>
-            <img src="uevora_logo.png" alt="University of Évora" class="university-logo reveal-logo">
+            <div class="logo-pair reveal-logo"><img src="ue-hydro_logo.svg" alt="UE-hydro" class="uehydro-logo"><span class="logo-sep"></span><img src="uevora_logo.png" alt="University of Évora" class="university-logo"></div>
             <button class="pdf-btn" onclick="exportToPDF()">📄 Export to PDF</button>
         </div>
 
@@ -881,7 +892,7 @@
         <div class="slide section-slide" data-slide="7">
             <div class="section-number">01</div>
             <h2>Theoretical Framework</h2>
-            <img src="uevora_logo.png" alt="University of Évora" class="university-logo">
+            <div class="logo-pair"><img src="ue-hydro_logo.svg" alt="UE-hydro" class="uehydro-logo"><span class="logo-sep"></span><img src="uevora_logo.png" alt="University of Évora" class="university-logo"></div>
         </div>
 
         <!-- Slide 8: Mass Balance -->
@@ -1051,7 +1062,7 @@
         <div class="slide section-slide" data-slide="11">
             <div class="section-number">02</div>
             <h2>Supported Processes</h2>
-            <img src="uevora_logo.png" alt="University of Évora" class="university-logo">
+            <div class="logo-pair"><img src="ue-hydro_logo.svg" alt="UE-hydro" class="uehydro-logo"><span class="logo-sep"></span><img src="uevora_logo.png" alt="University of Évora" class="university-logo"></div>
         </div>
 
         <!-- Slide 12: Biogeochemical Processes -->
@@ -1181,7 +1192,7 @@
         <div class="slide section-slide" data-slide="14">
             <div class="section-number">03</div>
             <h2>Applications</h2>
-            <img src="uevora_logo.png" alt="University of Évora" class="university-logo">
+            <div class="logo-pair"><img src="ue-hydro_logo.svg" alt="UE-hydro" class="uehydro-logo"><span class="logo-sep"></span><img src="uevora_logo.png" alt="University of Évora" class="university-logo"></div>
         </div>
 
         <!-- Slide 15: Application Areas -->
@@ -1438,7 +1449,7 @@ cd /path/to/openwq/ && claude
                     <strong>Contact:</strong> diogo.costa@uevora.pt
                 </p>
             </div>
-            <img src="uevora_logo.png" alt="University of Évora" class="university-logo">
+            <div class="logo-pair"><img src="ue-hydro_logo.svg" alt="UE-hydro" class="uehydro-logo"><span class="logo-sep"></span><img src="uevora_logo.png" alt="University of Évora" class="university-logo"></div>
             <button class="pdf-btn" onclick="exportToPDF()">📄 Export to PDF</button>
         </div>
 

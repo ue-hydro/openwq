@@ -241,6 +241,17 @@
             border-color: var(--primary);
         }
     </style>
+
+    <style>
+        /* UE-hydro and University of Évora logos, side by side at the bottom right of a slide */
+        .logo-pair { position: absolute; bottom: 30px; right: 40px; display: flex; align-items: center; gap: 22px; }
+        .logo-pair .university-logo { position: static !important; }
+        .logo-pair .uehydro-logo { height: 46px; width: auto; opacity: 0.95; }
+        .logo-pair .logo-sep { width: 1px; height: 44px; background: rgba(255, 255, 255, 0.35); }
+        .slide.title-slide .logo-pair .uehydro-logo { height: 54px; }
+        .slide.section-slide .logo-pair .uehydro-logo { height: 42px; opacity: 0.85; filter: brightness(0) invert(1); }   /* white, like the UÉvora logo, on the coloured section slides */
+        @media print { .logo-pair img { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; } }
+    </style>
 </head>
 <body>
     <div class="presentation" id="presentation">
@@ -253,7 +264,7 @@
                 Five methods for defining chemical loading — from simple CSV files<br>
                 to land-use calculations and machine learning predictions
             </div>
-            <img src="uevora_logo.png" alt="University of Évora" class="university-logo reveal-logo">
+            <div class="logo-pair reveal-logo"><img src="ue-hydro_logo.svg" alt="UE-hydro" class="uehydro-logo"><span class="logo-sep"></span><img src="uevora_logo.png" alt="University of Évora" class="university-logo"></div>
             <button class="pdf-btn" onclick="exportToPDF()">📄 Export to PDF</button>
         </div>
 
@@ -393,7 +404,7 @@
         <div class="slide section-slide" data-slide="5">
             <div class="section-number">01</div>
             <h2>JSON Inline Format</h2>
-            <img src="uevora_logo.png" alt="University of Évora" class="university-logo">
+            <div class="logo-pair"><img src="ue-hydro_logo.svg" alt="UE-hydro" class="uehydro-logo"><span class="logo-sep"></span><img src="uevora_logo.png" alt="University of Évora" class="university-logo"></div>
         </div>
 
         <!-- Slide 5: JSON Format -->
@@ -451,7 +462,7 @@
         <div class="slide section-slide teal" data-slide="7">
             <div class="section-number">02</div>
             <h2>CSV/ASCII Files</h2>
-            <img src="uevora_logo.png" alt="University of Évora" class="university-logo">
+            <div class="logo-pair"><img src="ue-hydro_logo.svg" alt="UE-hydro" class="uehydro-logo"><span class="logo-sep"></span><img src="uevora_logo.png" alt="University of Évora" class="university-logo"></div>
         </div>
 
         <!-- Slide 7: CSV Format -->
@@ -508,7 +519,7 @@ YYYY,MM,DD,HH,MIN,SEC,ix,iy,iz,load,load_type
         <div class="slide section-slide purple" data-slide="9">
             <div class="section-number">03</div>
             <h2>HDF5 Coupling</h2>
-            <img src="uevora_logo.png" alt="University of Évora" class="university-logo">
+            <div class="logo-pair"><img src="ue-hydro_logo.svg" alt="UE-hydro" class="uehydro-logo"><span class="logo-sep"></span><img src="uevora_logo.png" alt="University of Évora" class="university-logo"></div>
         </div>
 
         <!-- Slide 9: HDF5 Format -->
@@ -574,7 +585,7 @@ YYYY,MM,DD,HH,MIN,SEC,ix,iy,iz,load,load_type
         <div class="slide section-slide" data-slide="11">
             <div class="section-number">04</div>
             <h2>Land Use Based Loading</h2>
-            <img src="uevora_logo.png" alt="University of Évora" class="university-logo">
+            <div class="logo-pair"><img src="ue-hydro_logo.svg" alt="UE-hydro" class="uehydro-logo"><span class="logo-sep"></span><img src="uevora_logo.png" alt="University of Évora" class="university-logo"></div>
         </div>
 
         <!-- Slide 11: LULC Static -->
@@ -679,7 +690,7 @@ YYYY,MM,DD,HH,MIN,SEC,ix,iy,iz,load,load_type
         <div class="slide section-slide purple" data-slide="14">
             <div class="section-number">05</div>
             <h2>Machine Learning</h2>
-            <img src="uevora_logo.png" alt="University of Évora" class="university-logo">
+            <div class="logo-pair"><img src="ue-hydro_logo.svg" alt="UE-hydro" class="uehydro-logo"><span class="logo-sep"></span><img src="uevora_logo.png" alt="University of Évora" class="university-logo"></div>
         </div>
 
         <!-- Slide 14: ML Method -->
@@ -933,7 +944,7 @@ date,discharge_m3s,precip_mm,temp_c,NO3-N,TP
         <div class="slide title-slide" data-slide="20">
             <h1 style="font-size: 3.5rem;">Thank You</h1>
             <div class="subtitle" style="font-size: 1.8rem;">Questions?</div>
-            <img src="uevora_logo.png" alt="University of Évora" class="university-logo">
+            <div class="logo-pair"><img src="ue-hydro_logo.svg" alt="UE-hydro" class="uehydro-logo"><span class="logo-sep"></span><img src="uevora_logo.png" alt="University of Évora" class="university-logo"></div>
             <button class="pdf-btn" onclick="exportToPDF()">📄 Export to PDF</button>
         </div>
 
