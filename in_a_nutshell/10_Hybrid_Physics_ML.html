@@ -241,6 +241,17 @@
         .comparison-box.purple h4 { border-color: var(--purple); color: var(--purple); }
         .comparison-box li { font-size: 1.05rem; margin-bottom: 10px; }
     </style>
+
+    <style>
+        /* UE-hydro and University of Évora logos, side by side at the bottom right of a slide */
+        .logo-pair { position: absolute; bottom: 30px; right: 40px; display: flex; align-items: center; gap: 22px; }
+        .logo-pair .university-logo { position: static !important; }
+        .logo-pair .uehydro-logo { height: 46px; width: auto; opacity: 0.95; }
+        .logo-pair .logo-sep { width: 1px; height: 44px; background: rgba(255, 255, 255, 0.35); }
+        .slide.title-slide .logo-pair .uehydro-logo { height: 54px; }
+        .slide.section-slide .logo-pair .uehydro-logo { height: 42px; opacity: 0.85; filter: brightness(0) invert(1); }   /* white, like the UÉvora logo, on the coloured section slides */
+        @media print { .logo-pair img { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; } }
+    </style>
 </head>
 <body>
     <div class="presentation" id="presentation">
@@ -253,7 +264,7 @@
                 Machine learning layered on the governing equations &mdash;<br>
                 switchable, bounded, and exact-physics when turned off
             </div>
-            <img src="uevora_logo.png" alt="University of Évora" class="university-logo reveal-logo">
+            <div class="logo-pair reveal-logo"><img src="ue-hydro_logo.svg" alt="UE-hydro" class="uehydro-logo"><span class="logo-sep"></span><img src="uevora_logo.png" alt="University of Évora" class="university-logo"></div>
             <button class="pdf-btn" onclick="exportToPDF()">📄 Export to PDF</button>
         </div>
 
@@ -488,7 +499,7 @@
         <div class="slide title-slide" data-slide="16">
             <h1 style="font-size:3.5rem;">Thank You</h1>
             <div class="subtitle" style="font-size:1.8rem;">Questions?</div>
-            <img src="uevora_logo.png" alt="University of Évora" class="university-logo">
+            <div class="logo-pair"><img src="ue-hydro_logo.svg" alt="UE-hydro" class="uehydro-logo"><span class="logo-sep"></span><img src="uevora_logo.png" alt="University of Évora" class="university-logo"></div>
             <button class="pdf-btn" onclick="exportToPDF()">📄 Export to PDF</button>
         </div>
     </div>

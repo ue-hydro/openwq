@@ -241,6 +241,17 @@
         .badge.new { background: var(--secondary); color: white; }
         .badge.phreeqc { background: var(--purple); color: white; }
     </style>
+
+    <style>
+        /* UE-hydro and University of Évora logos, side by side at the bottom right of a slide */
+        .logo-pair { position: absolute; bottom: 30px; right: 40px; display: flex; align-items: center; gap: 22px; }
+        .logo-pair .university-logo { position: static !important; }
+        .logo-pair .uehydro-logo { height: 46px; width: auto; opacity: 0.95; }
+        .logo-pair .logo-sep { width: 1px; height: 44px; background: rgba(255, 255, 255, 0.35); }
+        .slide.title-slide .logo-pair .uehydro-logo { height: 54px; }
+        .slide.section-slide .logo-pair .uehydro-logo { height: 42px; opacity: 0.85; filter: brightness(0) invert(1); }   /* white, like the UÉvora logo, on the coloured section slides */
+        @media print { .logo-pair img { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; } }
+    </style>
 </head>
 <body>
     <div class="presentation" id="presentation">
@@ -253,7 +264,7 @@
                 Pre-built biogeochemical reaction frameworks for NATIVE_BGC_FLEX and PHREEQC<br>
                 — ready to use, easy to customize
             </div>
-            <img src="uevora_logo.png" alt="University of Évora" class="university-logo reveal-logo">
+            <div class="logo-pair reveal-logo"><img src="ue-hydro_logo.svg" alt="UE-hydro" class="uehydro-logo"><span class="logo-sep"></span><img src="uevora_logo.png" alt="University of Évora" class="university-logo"></div>
             <button class="pdf-btn" onclick="exportToPDF()">📄 Export to PDF</button>
         </div>
 
@@ -355,7 +366,7 @@
         <div class="slide section-slide" data-slide="4">
             <div class="section-number">01</div>
             <h2>Individual Chemicals</h2>
-            <img src="uevora_logo.png" alt="University of Évora" class="university-logo">
+            <div class="logo-pair"><img src="ue-hydro_logo.svg" alt="UE-hydro" class="uehydro-logo"><span class="logo-sep"></span><img src="uevora_logo.png" alt="University of Évora" class="university-logo"></div>
         </div>
 
         <!-- Slide 4: Nutrients -->
@@ -773,7 +784,7 @@
         <div class="slide section-slide green" data-slide="12">
             <div class="section-number">02</div>
             <h2>Popular Model Frameworks</h2>
-            <img src="uevora_logo.png" alt="University of Évora" class="university-logo">
+            <div class="logo-pair"><img src="ue-hydro_logo.svg" alt="UE-hydro" class="uehydro-logo"><span class="logo-sep"></span><img src="uevora_logo.png" alt="University of Évora" class="university-logo"></div>
         </div>
 
         <!-- Slide 12: Popular Models -->
@@ -836,7 +847,7 @@
         <div class="slide section-slide purple" data-slide="14">
             <div class="section-number">03</div>
             <h2>Thermodynamic Templates</h2>
-            <img src="uevora_logo.png" alt="University of Évora" class="university-logo">
+            <div class="logo-pair"><img src="ue-hydro_logo.svg" alt="UE-hydro" class="uehydro-logo"><span class="logo-sep"></span><img src="uevora_logo.png" alt="University of Évora" class="university-logo"></div>
         </div>
 
         <!-- Slide 14: Thermodynamic Templates -->
@@ -888,7 +899,7 @@
         <div class="slide section-slide teal" data-slide="16">
             <div class="section-number">04</div>
             <h2>PHREEQC Templates</h2>
-            <img src="uevora_logo.png" alt="University of Évora" class="university-logo">
+            <div class="logo-pair"><img src="ue-hydro_logo.svg" alt="UE-hydro" class="uehydro-logo"><span class="logo-sep"></span><img src="uevora_logo.png" alt="University of Évora" class="university-logo"></div>
         </div>
 
         <!-- Slide 16: PHREEQC Templates -->
@@ -1055,7 +1066,7 @@
             <div class="tagline" style="margin-top: 30px;">
                 <a href="https://github.com/ue-hydro/openwq" style="color: var(--secondary);">github.com/ue-hydro/openwq</a>
             </div>
-            <img src="uevora_logo.png" alt="University of Évora" class="university-logo">
+            <div class="logo-pair"><img src="ue-hydro_logo.svg" alt="UE-hydro" class="uehydro-logo"><span class="logo-sep"></span><img src="uevora_logo.png" alt="University of Évora" class="university-logo"></div>
             <button class="pdf-btn" onclick="exportToPDF()">📄 Export to PDF</button>
         </div>
 
