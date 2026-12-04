@@ -413,9 +413,9 @@ class OpenWQ_wqconfig
         // relative tolerance leaves integration errors of ~0.1-1 % in batch tests (verification
         // case 3); 1e-6 reproduces the numerical reference to ~1e-5.
         double sundials_reltol = 1e-2;
-        // PhreeqcRM parallel settings (COMPUTATIONAL_SETTINGS, optional): threads of PhreeqcRM (-1: USE_NUM_THREADS),
-        // fraction of the load rebalanced between its threads after each RunCells (< 0: PhreeqcRM default, 0.5),
-        // rebalancing by the time of each cell (1) or of each thread (0) (-1: PhreeqcRM default, by cell)
+        // PhreeqcRM parallel settings (COMPUTATIONAL_SETTINGS, optional): threads of PhreeqcRM (-1: USE_NUM_THREADS,
+        // and OpenWQ's own loops then run on 1 thread), fraction of the load rebalanced between its threads after each
+        // RunCells (< 0: PhreeqcRM default, 0.5), rebalancing by the time of each cell (1) or of each thread (0, and -1)
         int phreeqc_num_threads = -1;
         double phreeqc_rebalance_fraction = -1.0;
         int phreeqc_rebalance_by_cell = -1;

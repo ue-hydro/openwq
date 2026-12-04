@@ -62,10 +62,14 @@ void OpenWQ_CH_model::phreeqc_setup(
     // because calc_dens() crashed with several; density and saturation are now
     // set by OpenWQ before the first RunCells (UseSolutionDensityVolume(false)), so
     // PHREEQC no longer computes them.
-    // COMPUTATIONAL_SETTINGS > PHREEQC_NUM_THREADS sets the threads of PhreeqcRM apart from those of OpenWQ's own
-    // loops (USE_NUM_THREADS, used when it is absent).
-    int nthreads = std::max(1, OpenWQ_wqconfig.phreeqc_num_threads > 0 ? OpenWQ_wqconfig.phreeqc_num_threads
-                                                                        : OpenWQ_wqconfig.get_num_threads_requested());
+    // Threads. Without COMPUTATIONAL_SETTINGS > PHREEQC_NUM_THREADS (the default), PhreeqcRM takes the
+    // USE_NUM_THREADS threads and OpenWQ's own loops (transport, sources, output) run on one: in a PHREEQC run they
+    // are a small share of the time, and their threads only add overhead (an EQ basin of 75 reaction cells ran in
+    // 55 s instead of 77 s with 8 threads; the results do not depend on the threads). With PHREEQC_NUM_THREADS given,
+    // PhreeqcRM takes those and OpenWQ's own loops keep USE_NUM_THREADS.
+    const bool split_default = OpenWQ_wqconfig.phreeqc_num_threads <= 0;
+    int nthreads = std::max(1, split_default ? OpenWQ_wqconfig.get_num_threads_requested()
+                                             : OpenWQ_wqconfig.phreeqc_num_threads);
     // PhreeqcRM refuses more threads than reaction cells (CreateMapping fails, and the run then crashed). The cells
     // that react are those of the compartments with a reaction block in BIOGEOCHEMISTRY_CONFIGURATION (setIC_phreeqc
     // leaves the others out); when none has one, every cell runs. Cap the threads at that number.
@@ -95,16 +99,23 @@ void OpenWQ_CH_model::phreeqc_setup(
     std::string msg_string = "<OpenWQ> PHREEQC: Creating PhreeqcRM with nxyz=" + std::to_string(nxyz)
         + ", nthreads=" + std::to_string(nthreads);
     OpenWQ_output.ConsoleLog(OpenWQ_wqconfig, msg_string, true, true);
+    if (split_default && OpenWQ_wqconfig.get_num_threads_requested() > 1) {
+        OpenWQ_wqconfig.set_num_threads_requested(1);
+        msg_string = "<OpenWQ> PHREEQC: OpenWQ's own loops run on 1 thread, PhreeqcRM on " + std::to_string(nthreads)
+            + " (set COMPUTATIONAL_SETTINGS > PHREEQC_NUM_THREADS to choose both)";
+        OpenWQ_output.ConsoleLog(OpenWQ_wqconfig, msg_string, true, true);
+    }
 
     OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm = std::unique_ptr<PhreeqcRM>(new PhreeqcRM(nxyz, nthreads));
 
-    // Load rebalancing between the threads of PhreeqcRM (COMPUTATIONAL_SETTINGS PHREEQC_REBALANCE_FRACTION and
-    // PHREEQC_REBALANCE_BY_CELL; PhreeqcRM's defaults otherwise). Speed only: a cell gives the same result on any thread.
+    // Load rebalancing between the threads of PhreeqcRM (COMPUTATIONAL_SETTINGS PHREEQC_REBALANCE_FRACTION, default
+    // PhreeqcRM's 0.5, and PHREEQC_REBALANCE_BY_CELL, default false: by the time of each thread). PhreeqcRM's own
+    // default, by the time of each cell, misjudged the load with few cells per thread (8 threads no faster than 4 in
+    // a basin of 21 reaction cells). Speed only: a cell gives the same result on any thread.
     if (OpenWQ_wqconfig.phreeqc_rebalance_fraction >= 0.0)
         OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->SetRebalanceFraction(OpenWQ_wqconfig.phreeqc_rebalance_fraction);
-    if (OpenWQ_wqconfig.phreeqc_rebalance_by_cell >= 0)
-        OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->SetRebalanceByCell(OpenWQ_wqconfig.phreeqc_rebalance_by_cell == 1);
-    if (OpenWQ_wqconfig.phreeqc_rebalance_fraction >= 0.0 || OpenWQ_wqconfig.phreeqc_rebalance_by_cell >= 0) {
+    OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->SetRebalanceByCell(OpenWQ_wqconfig.phreeqc_rebalance_by_cell == 1);
+    if (nthreads > 1) {
         msg_string = "<OpenWQ> PHREEQC: load rebalancing fraction "
             + std::to_string(OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->GetRebalanceFraction())
             + ", by " + (OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->GetRebalanceByCell() ? "cell" : "thread");

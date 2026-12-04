@@ -133,9 +133,10 @@ void OpenWQ_readjson::SetConfigInfo_compute(
             exit(EXIT_FAILURE);
         }
     }
-    // Optional PhreeqcRM parallel settings: PHREEQC_NUM_THREADS (threads of PhreeqcRM, default USE_NUM_THREADS),
-    // PHREEQC_REBALANCE_FRACTION (0 to 1, default PhreeqcRM's 0.5) and PHREEQC_REBALANCE_BY_CELL (true/false, default
-    // PhreeqcRM's true). They change the speed only: the results do not depend on the threads or on the rebalancing.
+    // Optional PhreeqcRM parallel settings: PHREEQC_NUM_THREADS (threads of PhreeqcRM; absent, PhreeqcRM takes
+    // USE_NUM_THREADS and OpenWQ's own loops run on 1 thread), PHREEQC_REBALANCE_FRACTION (0 to 1, default PhreeqcRM's
+    // 0.5) and PHREEQC_REBALANCE_BY_CELL (true/false, default false). They change the speed only: the results do not
+    // depend on the threads or on the rebalancing.
     try {
         if (json_computeSettings.contains("PHREEQC_NUM_THREADS")) {
             const int v = json_computeSettings["PHREEQC_NUM_THREADS"].get<int>();
