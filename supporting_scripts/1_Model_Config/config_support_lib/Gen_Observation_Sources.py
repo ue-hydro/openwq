@@ -699,7 +699,7 @@ GEMSTAT_FILE_CODES = {
 def _adapter_gemstat(key, ctx) -> pd.DataFrame:
     """GEMStat (UNEP GEMS/Water open subset) — GFQA_v2.zip: per-parameter CSVs
     joined to station metadata for lat/lon. Reads only the parameter files that
-    contain a target BGC species."""
+    contain a target BGC species. Keeps river stations only (see below)."""
     import zipfile
     cfg = OBSERVATION_SOURCES[key]
     cache = Path(ctx["cache_dir"]) / cfg.get("cache", "GFQA_v2.zip")
@@ -715,6 +715,16 @@ def _adapter_gemstat(key, ctx) -> pd.DataFrame:
         print(f"  WARNING: GEMStat archive unreadable ({exc}).")
         ctx["_status"] = "download_failed"
         return _empty_harmonized()
+
+    # Observations are compared with river (CHANNEL) cells: keep GEMStat river
+    # stations only. GEMStat also holds groundwater wells and lake/reservoir/
+    # wetland stations ('Water Type'), which GRQA excludes; mapped to the
+    # nearest river cell they would read as river water.
+    if "Water Type" in st.columns:
+        n_all = len(st)
+        st = st[st["Water Type"].astype(str).str.strip().eq("River station")]
+        print(f"  GEMStat: {len(st)} of {n_all} stations are river stations "
+              f"(groundwater/lake/reservoir/wetland stations dropped).")
 
     def _num(series):
         return pd.to_numeric(series.astype(str).str.replace(",", ".", regex=False),

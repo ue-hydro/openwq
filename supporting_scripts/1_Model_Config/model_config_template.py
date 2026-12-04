@@ -888,7 +888,8 @@ river_network_mapping_key = None
 #   "camels_chem" CAMELS-Chem — 516 US headwater catchments: NO3/TN/DOC/DO/pH/
 #                 ions; gauge lat/lon resolved from the USGS site svc.[overlaps WQP]
 #   "gemstat"     GEMStat open (CC-BY) subset — GLOBAL nutrients/ions/oxygen/carbon.
-#                                                                     [inside GRQA]
+#                 River stations only (groundwater wells and lake/reservoir/
+#                 wetland stations are dropped).                     [inside GRQA]
 #   "eccc"        ECCC National Long-term WQ network — CANADA, auto-download. Nutrients
 #                 incl. ammonia and nitrate AS N, dissolved oxygen, major ions, pH,
 #                 metals; 2000-present, per-basin (auto-discovered), coords from the
