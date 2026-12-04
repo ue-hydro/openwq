@@ -752,6 +752,37 @@ During model initialization, the PHREEQC module performs the following steps:
 6. **Verification**: Confirms that the number of discovered components matches the OpenWQ configuration
 
 
+Parallel runs
+"""""""""""""
+
+PhreeqcRM solves the reaction cells (the cells of the compartments with a reaction block) in parallel: it splits them
+into one block per thread, and each thread has its own PHREEQC instance. By default PhreeqcRM takes the
+``USE_NUM_THREADS`` threads of the master file and OpenWQ's own loops (transport, sources, output) run on one thread:
+in a PHREEQC run they are a small share of the time, and their threads only add overhead. ``PHREEQC_NUM_THREADS``
+(``COMPUTATIONAL_SETTINGS``) sets the threads of PhreeqcRM explicitly, and OpenWQ's own loops then keep
+``USE_NUM_THREADS``. The threads are never more than the reaction cells (PhreeqcRM refuses more). After each step
+PhreeqcRM moves cells between the threads to even their load: a fraction ``PHREEQC_REBALANCE_FRACTION`` of the imbalance
+(default 0.5), estimated from the time of each thread (``PHREEQC_REBALANCE_BY_CELL: false``, the default) or of each
+cell (``true``, PhreeqcRM's own default, which misjudged the load with few cells per thread). These settings change the
+speed only: a cell gives the same result on any thread, and the outputs are bitwise identical with any number of
+threads.
+
+In basins of 21 to 119 reaction cells (3-month EQ runs, Apple M-series in Docker), the PHREEQC step ran 2.5 to 3.5
+times faster with 4 threads than with 1, and 4 to 5.4 times faster with 8. The rest of the time step (host models,
+transport) is serial, so the wall time gains less, and with few reaction cells per thread the slowest cell sets the
+time: where many simulations are needed (calibration), running several side by side on a few threads each uses the
+cores better than one simulation on many.
+
+Most of the time of PHREEQC goes to the integration of the KINETICS rates: the Runge-Kutta-Fehlberg scheme solves the
+full speciation at each of its stages (about 7 equilibrium solves per cell and time step). The ``.pqi`` settings of the
+integrator (``-tol``, ``-runge_kutta``, ``-cvode``) and of the equilibrium solver (``KNOBS``) did not make it faster in
+these tests, and neither did calling PHREEQC less often than every host step without changing the pH and the
+un-ionized ammonia of the reaches.
+
+With the environment variable ``OPENWQ_PHREEQC_TIMING`` set, OpenWQ prints the time of the PHREEQC step, split into its
+preparation, the PhreeqcRM calls and RunCells, every 1000 steps and at the end of the run (standard error).
+
+
 Example PHREEQC input file
 """"""""""""""""""""""""""""
 
