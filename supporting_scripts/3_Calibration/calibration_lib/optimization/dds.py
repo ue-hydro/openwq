@@ -51,6 +51,9 @@ class DDSResult:
     n_evaluations: int
     converged: bool = False
     convergence_reason: str = ""
+    # True when the search stopped early because the next evaluation could not
+    # finish before the batch job's time limit (PDDS); a --resume continues it.
+    stopped_for_time: bool = False
 
     def to_dict(self) -> Dict:
         """Convert results to dictionary for JSON serialization."""
@@ -63,6 +66,7 @@ class DDSResult:
             "n_evaluations": self.n_evaluations,
             "converged": self.converged,
             "convergence_reason": self.convergence_reason,
+            "stopped_for_time": bool(self.stopped_for_time),
             "history": [
                 {"eval": int(h[0]), "objective": float(h[1]),
                  "params": [float(p) for p in h[2]],

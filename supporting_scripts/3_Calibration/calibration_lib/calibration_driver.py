@@ -27,6 +27,7 @@ import sys
 import shutil
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Dict, List, Any, Optional
 from datetime import datetime
@@ -46,6 +47,7 @@ from .objective_functions import ObjectiveFunction
 from .checkpoint import CheckpointManager
 from .optimization.dds import (DDS, DDSResult, RandomSearch,
                                ParallelDDS, ParallelRandom)
+from .optimization.pdds import SharedParallelDDS, SeparableParallelDDS
 from .sensitivity.morris_screening import MorrisScreening
 from .sensitivity.sobol_analysis import SobolAnalysis
 from .postprocessing.results_analysis import ResultsAnalyzer
@@ -63,8 +65,52 @@ _ALGO_DISPLAY = {
     "DDS": "DDS sequential",
     "DDS_PARALLEL": "DDS parallel chains",
     "PARALLEL_DDS": "DDS parallel chains",
+    "PDDS": "DDS parallel, shared best",
     "RANDOM": "RANDOM parallel",
 }
+
+# Written in <work_dir>/results when a search stopped because the next
+# evaluation would not finish before the batch job's time limit: the stage is
+# NOT complete, a --resume continues it (and removes the marker).
+STOPPED_FOR_TIME_MARKER = "STOPPED_FOR_TIME.txt"
+
+
+def _job_deadline(reserve_min: Optional[float] = None) -> Optional[float]:
+    """Epoch seconds by which the last evaluation must have finished, or None
+    when not running in a batch job with a time limit.
+
+    The job's end time comes from ``OWQ_JOB_END_EPOCH`` (explicit), else
+    ``SLURM_JOB_END_TIME`` (Slurm >= 23.02 sets it in the batch environment),
+    else ``squeue -j $SLURM_JOB_ID -o %e``. ``reserve_min`` minutes (default
+    ``OWQ_JOB_END_RESERVE_MIN`` or 45) are kept free for the end-of-stage work
+    (scoring, results report)."""
+    import subprocess as _sp
+    from datetime import datetime as _dt
+    end = None
+    for var in ("OWQ_JOB_END_EPOCH", "SLURM_JOB_END_TIME"):
+        v = os.environ.get(var)
+        if v:
+            try:
+                end = float(v)
+                break
+            except ValueError:
+                pass
+    if end is None and os.environ.get("SLURM_JOB_ID"):
+        try:
+            out = _sp.run(["squeue", "-h", "-j", os.environ["SLURM_JOB_ID"], "-o", "%e"],
+                          capture_output=True, text=True, timeout=30).stdout.strip()
+            if out and out not in ("N/A", "Unknown", "NONE"):
+                end = _dt.strptime(out.splitlines()[0].strip(), "%Y-%m-%dT%H:%M:%S").timestamp()
+        except Exception as e:
+            logger.debug(f"job end time not read from squeue: {e}")
+    if end is None:
+        return None
+    if reserve_min is None:
+        try:
+            reserve_min = float(os.environ.get("OWQ_JOB_END_RESERVE_MIN", "45"))
+        except ValueError:
+            reserve_min = 45.0
+    return end - 60.0 * float(reserve_min)
 
 
 _CASCADE_PROGRESS = ""   # set while a sub-basin cascade stage runs (shown in the banner)
@@ -1153,6 +1199,23 @@ def run_calibration(
     # -------------------------------------------------------------------------
     if resume:
         import re as _re_r
+        # A search stopped for the batch job's time limit continues here.
+        _stop_marker = work_dir / "results" / STOPPED_FOR_TIME_MARKER
+        if _stop_marker.is_file():
+            logger.info("RESUME: the previous job stopped this search before its time "
+                        "limit (%s) - continuing it", _stop_marker.name)
+            try:
+                _stop_marker.unlink()
+            except OSError:
+                pass
+        # ...and one that CONVERGED is complete (its budget is only a cap).
+        _converged_before = False
+        try:
+            with open(work_dir / "results" / "optimization_results.json") as _f:
+                _oj = json.load(_f)
+            _converged_before = bool(_oj.get("converged")) and not _oj.get("stopped_for_time")
+        except Exception:
+            pass
         _evd = work_dir / "evaluations"
         _existing = ([d for d in sorted(_evd.glob("eval_*"))
                       if _re_r.search(r"eval_\d+", d.name)
@@ -1177,7 +1240,10 @@ def run_calibration(
                 work_dir, model_runner, obj_func, n_workers=n_parallel)
             logger.info("Resume repair: %d scanned, %d re-run OK, %d still "
                         "failing.", _ns, _nr, _nb)
-            _topup = len(_existing) < max_evaluations
+            _topup = len(_existing) < max_evaluations and not _converged_before
+            if _converged_before:
+                logger.info("RESUME: the search had already converged "
+                            "(results/optimization_results.json) - no top-up.")
             if _topup:
                 logger.info("RESUME TOP-UP: %d of %d target evaluations present "
                             "— after the repair the optimiser CONTINUES from the "
@@ -1596,6 +1662,8 @@ def run_calibration(
     _setup_lock = _threading.Lock()
     _score_lock = _threading.Lock()
 
+    _station_objs_by_eval: Dict[int, Dict[int, float]] = {}
+
     def chain_objective(point_opt, eval_num, chain_id):
         eval_id = int(start_eval) + int(eval_num)
         params_opt = np.asarray(point_opt)
@@ -1616,12 +1684,23 @@ def run_calibration(
             eval_dir, str(eval_dir / "openWQ_master.json"), eval_id)
         with _score_lock:
             _register_eval_outcome(ok, eval_id, eval_dir, err)
+            _st_objs = {}
             if ok:
                 obj_val = obj_func.compute(eval_dir / "openwq_out")
                 _append_all_simulated(eval_id)
+                # each station's own objective (same metric/weights as the
+                # pooled one): drives the separable zone search and its resume
+                try:
+                    _st_objs = {int(float(k)): float(v) for k, v in
+                                (getattr(obj_func, "_last_reach_objectives", None) or {}).items()}
+                    with open(eval_dir / "station_objectives.json", "w") as f:
+                        json.dump({str(k): v for k, v in _st_objs.items()}, f, indent=1)
+                except Exception as _e:
+                    logger.debug(f"station objectives not written: {_e}")
             else:
                 logger.warning(f"Evaluation {eval_id} failed: {err}")
                 obj_val = 1e10
+            _station_objs_by_eval[eval_id] = _st_objs
             with open(eval_dir / "objective.txt", 'w') as f:
                 f.write(f"objective: {obj_val}\n")
                 f.write(f"success: {ok}\n")
@@ -1700,6 +1779,84 @@ def run_calibration(
             batch_objective,
             callback=checkpoint_callback
         )
+    elif (kwargs.get("separable_groups")
+          and algorithm in ("PDDS", "DDS_PARALLEL", "PARALLEL_DDS", "DDS")) \
+            or algorithm == "PDDS":
+        # PDDS: n_parallel workers share ONE current best (asynchronous). With
+        # separable_groups ({station: [parameter names]}, from a cascade zone
+        # stage) every run carries a candidate for every group and each group
+        # keeps its block by its OWN station's objective.
+        if early_stop_patience:
+            logger.warning("early_stop_patience applies to sequential DDS only - PDDS uses "
+                           "convergence_tol / convergence_window instead")
+        _deadline = (_job_deadline() if kwargs.get("stop_before_job_end", True) else None)
+        if _deadline:
+            logger.info("PDDS: no evaluation is started that would not finish before %s "
+                        "(job time limit minus the reserve for the end-of-stage work)",
+                        time.strftime("%Y-%m-%d %H:%M", time.localtime(_deadline)))
+        _prior = [h for h in (_reconstruct_history_from_evals(work_dir) if start_eval > 0 else [])
+                  if int(h["eval_id"]) < int(start_eval)]
+
+        def _to_opt(params_real_dict):
+            try:
+                return np.array([np.log10(float(params_real_dict[n])) if t == "log"
+                                 else float(params_real_dict[n])
+                                 for n, t in zip(param_names, transforms)])
+            except (KeyError, ValueError, TypeError):
+                return None
+
+        _groups_names = kwargs.get("separable_groups") or {}
+        if _groups_names:
+            _idx = {n: i for i, n in enumerate(param_names)}
+            _groups = {int(g): [_idx[n] for n in names if n in _idx]
+                       for g, names in _groups_names.items()}
+            _groups = {g: v for g, v in _groups.items() if v}
+            _prior_sep = []
+            for h in _prior:
+                x = _to_opt(h.get("parameters") or {})
+                if x is None:
+                    continue
+                _so = {}
+                try:
+                    with open(work_dir / "evaluations" / f"eval_{int(h['eval_id']):04d}"
+                              / "station_objectives.json") as f:
+                        _so = {int(float(k)): float(v) for k, v in json.load(f).items()}
+                except Exception:
+                    pass
+                _prior_sep.append((x, _so))
+            optimizer = SeparableParallelDDS(
+                n_params=len(calibration_parameters), bounds=bounds_opt,
+                param_names=param_names, groups=_groups,
+                max_evals=max_evaluations - start_eval, n_workers=n_parallel,
+                seed=random_seed,
+                convergence_tol=kwargs.get("convergence_tol"),
+                convergence_window=kwargs.get("convergence_window"),
+                deadline=_deadline, schedule_offset=start_eval)
+
+            def _sep_objective(point_opt, eval_num, worker):
+                f = chain_objective(point_opt, eval_num, worker)
+                eid = int(start_eval) + int(eval_num)
+                with _score_lock:
+                    so = _station_objs_by_eval.pop(eid, {}) or {}
+                return f, {g: so[g] for g in _groups if g in so}
+
+            result = optimizer.optimize_async(
+                _sep_objective, initial_point=initial_opt,
+                callback=checkpoint_callback, prior=_prior_sep or None)
+        else:
+            optimizer = SharedParallelDDS(
+                n_params=len(calibration_parameters), bounds=bounds_opt,
+                param_names=param_names,
+                max_evals=max_evaluations - start_eval, n_workers=n_parallel,
+                seed=random_seed,
+                n_random_starts=(0 if _prior else None),
+                convergence_tol=kwargs.get("convergence_tol"),
+                convergence_window=kwargs.get("convergence_window"),
+                deadline=_deadline, schedule_offset=start_eval)
+            result = optimizer.optimize_async(
+                chain_objective, initial_point=initial_opt,
+                callback=checkpoint_callback,
+                prior_objectives=[float(h["objective"]) for h in _prior] or None)
     elif algorithm in ("DDS_PARALLEL", "PARALLEL_DDS"):
         if early_stop_patience:
             logger.warning("early_stop_patience applies to sequential DDS only "
@@ -1760,6 +1917,13 @@ def run_calibration(
     # Save results
     results_dir = work_dir / "results"
     result.save(results_dir / "optimization_results.json")
+    if getattr(result, "stopped_for_time", False):
+        with open(results_dir / STOPPED_FOR_TIME_MARKER, "w") as f:
+            f.write("This search stopped because the next evaluation would not finish before "
+                    "the batch job's time limit.\nRun the calibration again with --resume to "
+                    f"continue it ({result.n_evaluations + start_eval} evaluations so far).\n")
+        logger.warning("Search stopped before the job's time limit after %d evaluations - "
+                       "resubmit with --resume to continue", result.n_evaluations + start_eval)
 
     # Save best parameters
     with open(results_dir / "best_parameters.json", 'w') as f:
@@ -2029,6 +2193,7 @@ def run_calibration(
         "n_evaluations": result.n_evaluations + start_eval,
         "converged": result.converged,
         "convergence_reason": result.convergence_reason,
+        "stopped_for_time": bool(getattr(result, "stopped_for_time", False)),
         "convergence_eval": convergence_eval,
         "runtime_hours": runtime_hours,
         "history": calibration_history,

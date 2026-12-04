@@ -2088,6 +2088,12 @@ def get_bgc_template_path(model_config: Dict[str, Any]) -> Optional[str]:
         if os.path.isfile(candidate):
             return os.path.abspath(candidate)
 
+        # HPC bundle ($HPC_BASE/_owq_calib_code, made by the copy step): the
+        # support libs sit side by side, config_support_lib next to calibration_lib
+        candidate = os.path.join(os.path.dirname(this_dir), template_path)
+        if os.path.isfile(candidate):
+            return os.path.abspath(candidate)
+
     if os.path.isfile(template_path):
         return os.path.abspath(template_path)
 

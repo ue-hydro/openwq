@@ -427,6 +427,10 @@ def _build_settings_section(settings: Dict[str, Any]) -> str:
         ("Aggregation Method", settings.get("aggregation_method", "mean")),
         ("Random Seed", str(settings.get("random_seed", "None"))),
         ("Early stop (DDS patience)", _early_stop_label(settings)),
+        ("Convergence stop (PDDS)",
+         (f"ON &mdash; best improves by less than {settings.get('convergence_tol')} over "
+          f"{settings.get('convergence_window') or '2 x parallel runs'} evaluations"
+          if settings.get("convergence_tol") else "OFF &mdash; runs the full budget")),
     ]
 
     settings_rows = "".join(
@@ -2164,7 +2168,15 @@ def generate_interactive_setup(
         line: the local path you saved each to (auto-mapped to <code>$HPC_BASE</code>), or a path
         already relative to <code>$HPC_BASE</code>. Deploy each one first with steps 3.3 + 3.4 of
         ITS own setup report. Their parallel runs together may exceed the node's cores: the
-        operating system shares the cores, so none sits idle while another calibration waits.</p>
+        operating system shares the cores, so none sits idle while another calibration waits.
+        Optional after each path: <code>WORKERS MAX</code> = its parallel runs while the whole pack
+        runs, and the most it may use (memory) once others have FINISHED - e.g.
+        <code>.../danube/0_LISFLOOD_OPENWQ_calibration/calibration_config_danube_run.py 32 128</code>.
+        With numbers, each job gives the cores of the finished calibrations (their run script wrote
+        <code>CALIBRATION_COMPLETE.txt</code>) to the ones still running, in proportion to WORKERS,
+        up to MAX; finished ones are not started again.</p>
+      <label style="display:block;margin:.3rem 0;font-size:.76rem;">This calibration in the pack: max parallel runs once others have finished (memory; blank = its Parallel model runs)
+        <input type="number" id="pack_own_max" min="1" step="1" oninput="updateSubmitAll()" style="width:6rem;margin-left:.4rem;"></label>
       <textarea id="sibling_runs" rows="3" oninput="updateSubmitAll()"
         placeholder="/path/to/basins/danube/0_LISFLOOD_OPENWQ_calibration/calibration_config_danube_run.py"
         style="width:100%;box-sizing:border-box;background:var(--code-bg,#1e293b);color:#e2e8f0;
@@ -2909,13 +2921,18 @@ def _build_interactive_settings_section(container_runtime_default: str = "docker
         <div class="form-row">
             {rh.build_form_select("algorithm", "Algorithm",
                 [("DDS", "DDS sequential"),
+                 ("PDDS", "DDS parallel, shared best (PDDS)"),
                  ("DDS_PARALLEL", "DDS parallel chains"),
                  ("RANDOM", "RANDOM parallel")], "DDS",
                 "DDS sequential is the most sample-efficient (1 chain, no "
-                "parallelism). DDS parallel chains runs n_parallel independent "
-                "DDS chains at once — same efficiency, ~n_parallel× faster "
-                "wall-clock (recommended when you have spare cores). RANDOM "
-                "parallel is a fast but low-efficiency baseline.")}
+                "parallelism). DDS parallel, shared best (PDDS) runs n_parallel "
+                "model runs at once and every run, when it is scored, perturbs "
+                "the CURRENT BEST of the whole search (as OSTRICH's parallel "
+                "DDS): one search, many workers - recommended when each model "
+                "run is long and you have many cores. DDS parallel chains runs "
+                "n_parallel independent DDS chains that never share (each chain "
+                "gets max evaluations / n_parallel steps). RANDOM parallel is a "
+                "fast but low-efficiency baseline.")}
             {rh.build_form_number("max_evaluations", "Max Evaluations",
                 100, min_val=1, step=1,
                 hint="Total number of model evaluations")}
@@ -2939,6 +2956,36 @@ def _build_interactive_settings_section(container_runtime_default: str = "docker
                 "Patience (evaluations without improvement)",
                 50, min_val=1, step=1,
                 hint="Only used when Early stop is ON.")}
+        </div>
+        <div class="form-row">
+            {rh.build_form_checkbox(
+                "convergence_enabled",
+                "Convergence stop (PDDS)",
+                checked=False,
+                hint="OFF = run the full Max Evaluations budget. ON = stop when "
+                     "the best objective improved by less than the tolerance "
+                     "over the last N evaluations (in a separable cascade "
+                     "stage: every zone's own objective). Max Evaluations is "
+                     "then only a cap.")}
+            {rh.build_form_number("convergence_tol",
+                "Tolerance (objective units; KGE: 0.01)",
+                0.01, min_val=0, step=0.001,
+                hint="Only used when Convergence stop is ON.")}
+            {rh.build_form_number("convergence_window",
+                "Over the last N evaluations (blank = 2 x parallel runs)",
+                "", min_val=1, step=1,
+                hint="Only used when Convergence stop is ON.")}
+        </div>
+        <div class="form-row">
+            {rh.build_form_checkbox(
+                "stop_before_job_end",
+                "Start no run that cannot finish before the batch job ends (PDDS)",
+                checked=True,
+                hint="On SLURM: no evaluation is started when the runs so far say "
+                     "it would not finish before the job's time limit (minus 45 "
+                     "min for the end-of-stage work). The search stops cleanly, "
+                     "writes results/STOPPED_FOR_TIME.txt, and the next job with "
+                     "--resume continues it. No effect outside a batch job.")}
         </div>
         <div style="margin-top:.6rem;padding:.55rem .75rem;border-radius:8px;
              background:rgba(59,130,246,.10);border:1px solid rgba(59,130,246,.40);
@@ -3427,6 +3474,15 @@ def _build_interactive_execution_section(
                 "slurm_time", "Wall time (HH:MM:SS)", _hd("slurm_time", "48:00:00"),
                 hint="SLURM --time. Max run time before the job is killed.",
                 placeholder="48:00:00")}
+            {rh.build_form_number(
+                "chain_jobs", "Automatic follow-up jobs (--resume)", 0,
+                min_val=0, step=1,
+                hint="0 = off. N = when a job ends before the calibration is "
+                     "finished (PDDS stopped before the time limit, or 30 min "
+                     "before the limit), it submits ONE follow-up job with "
+                     "--resume that starts when it ends - at most N in all. A "
+                     "calibration that FAILED is never resubmitted. Each job "
+                     "bills its whole wall time: N x wall time is the cap.")}
         </div>
         <div class="form-row">
             {rh.build_form_number(
@@ -4521,6 +4577,11 @@ def _build_cascade_card(info: Optional[Dict[str, Any]], feature_label: str = "Re
                         <option value="upstream">the area-weighted value of the zones draining into it</option>
                         <option value="downstream_most">the value of the most downstream zone</option>
                     </select></div>
+                <div class="form-group"><label for="cascade_zone_search">Search of a level's zones</label>
+                    <select class="form-select" id="cascade_zone_search">
+                        <option value="separable" selected>zone by zone: every run tries a value set for every zone of the level, each zone kept by its own station</option>
+                        <option value="pooled">one search over all the level's zone values, scored on the level's stations pooled</option>
+                    </select></div>
                 <div class="form-group"><label for="cascade_load_start">Monthly load multipliers of a zone start from</label>
                     <select class="form-select" id="cascade_load_start">
                         <option value="observed" selected>the observed seasonal cycle at its station</option>
@@ -4528,7 +4589,7 @@ def _build_cascade_card(info: Optional[Dict[str, Any]], feature_label: str = "Re
                     </select></div>
             </div>
             <div class="form-group" style="margin-top:.6rem;">
-                <label>Zone-specific parameters (reaction rates, the load scale and the within-year load shape selected in the Parameters tab; the others keep one global value)</label>
+                <label>Zone-specific parameters (reaction rates, the load scale and the within-year load shape selected in the Parameters tab; the others keep one global value). &ldquo;zones only&rdquo;: held at its start value in the global stage and free per zone in the level stages (e.g. the annual load scale, when per-class load coefficients carry the global magnitudes)</label>
                 <div id="cascade-param-list" style="display:flex;flex-wrap:wrap;gap:.3rem .9rem;font-size:.82rem;"></div>
                 <p id="cascade-param-warn" style="display:none;color:#c2410c;font-size:.82rem;margin-top:.4rem;">
                     Tick at least one parameter: without zone-specific parameters only the global stage runs.</p>
@@ -4540,8 +4601,9 @@ def _build_cascade_card(info: Optional[Dict[str, Any]], feature_label: str = "Re
           var body = document.getElementById('cascade-body');
           var list = document.getElementById('cascade-param-list');
           function sync(){{
-            var keep = {{}};
+            var keep = {{}}, keepZo = {{}};
             list.querySelectorAll('.cascade-param-cb').forEach(function(cb){{ keep[cb.value] = cb.checked; }});
+            list.querySelectorAll('.cascade-zoneonly-cb').forEach(function(cb){{ keepZo[cb.value] = cb.checked; }});
             var html = '';
             var nOn = 0;
             document.querySelectorAll('.param-row').forEach(function(row){{
@@ -4557,13 +4619,17 @@ def _build_cascade_card(info: Optional[Dict[str, Any]], feature_label: str = "Re
               var dflt = true;
               var chk = (o.name in keep) ? keep[o.name] : dflt;
               if(chk) nOn++;
-              html += '<label style="display:flex;align-items:center;gap:.3rem"><input type="checkbox" class="cascade-param-cb" value="'
-                    + o.name.replace(/"/g,'&quot;') + '"' + (chk ? ' checked' : '') + '> ' + o.name + '</label>';
+              var zo = (o.name in keepZo) ? keepZo[o.name] : false;
+              var nm = o.name.replace(/"/g,'&quot;');
+              html += '<span style="display:inline-flex;align-items:center;gap:.3rem"><label style="display:flex;align-items:center;gap:.3rem"><input type="checkbox" class="cascade-param-cb" value="'
+                    + nm + '"' + (chk ? ' checked' : '') + '> ' + o.name + '</label>'
+                    + '<label title="held at its start value in the global stage, free per zone in the level stages" style="display:flex;align-items:center;gap:.2rem;font-size:.75rem;color:var(--text2)">(<input type="checkbox" class="cascade-zoneonly-cb" value="'
+                    + nm + '"' + (zo ? ' checked' : '') + '> zones only)</label></span>';
             }});
             list.innerHTML = html || '<span style="color:var(--muted)">no parameter selected in the Parameters tab</span>';
             var warn = document.getElementById('cascade-param-warn');
             if (warn) warn.style.display = (html && nOn === 0) ? '' : 'none';
-            list.querySelectorAll('.cascade-param-cb').forEach(function(cb){{
+            list.querySelectorAll('.cascade-param-cb, .cascade-zoneonly-cb').forEach(function(cb){{
               cb.addEventListener('change', function(){{ if (typeof updateScript === 'function') updateScript(); }});
             }});
           }}
@@ -5735,6 +5801,16 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     var _espEl = document.getElementById('early_stop_patience');
     s.early_stop_patience = (_esEl && _esEl.checked)
       ? ((_espEl && parseInt(_espEl.value)) || 50) : null;
+    // PDDS convergence stop: OFF -> null -> `None` (run the full budget).
+    var _cvEl = document.getElementById('convergence_enabled');
+    var _ctolEl = document.getElementById('convergence_tol');
+    var _cwinEl = document.getElementById('convergence_window');
+    s.convergence_tol = (_cvEl && _cvEl.checked)
+      ? ((_ctolEl && parseFloat(_ctolEl.value)) || 0.01) : null;
+    var _cwin = _cwinEl ? parseInt(_cwinEl.value) : NaN;
+    s.convergence_window = (s.convergence_tol && !isNaN(_cwin) && _cwin > 0) ? _cwin : null;
+    var _sjEl = document.getElementById('stop_before_job_end');
+    s.stop_before_job_end = _sjEl ? !!_sjEl.checked : true;
     // Container runtime: 'docker' or 'apptainer' (Singularity).
     var _crEl = document.getElementById('container_runtime');
     s.container_runtime = _crEl ? _crEl.value : 'docker';
@@ -5796,6 +5872,10 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     s.sibling_sbatches = _sibEl ? _sibEl.value : '';
     var _srEl = document.getElementById('sibling_runs');
     s.sibling_runs = _srEl ? _srEl.value : '';
+    var _pomEl = document.getElementById('pack_own_max');
+    s.pack_own_max = (_pomEl && parseInt(_pomEl.value) > 0) ? parseInt(_pomEl.value) : null;
+    var _cjEl = document.getElementById('chain_jobs');
+    s.chain_jobs = (_cjEl && parseInt(_cjEl.value) > 0) ? parseInt(_cjEl.value) : 0;
     // SLURM directives -> auto-filled sbatch (Execution tab). All optional;
     // guarded so older/customised reports without these fields still work.
     function _gv(id, dflt) {
@@ -5988,6 +6068,8 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     if (_cOn && _cOn.checked) {
       var _zp = [];
       document.querySelectorAll('.cascade-param-cb').forEach(function(cb){ if (cb.checked) _zp.push(cb.value); });
+      var _zo = [];
+      document.querySelectorAll('.cascade-zoneonly-cb').forEach(function(cb){ if (cb.checked && _zp.indexOf(cb.value) >= 0) _zo.push(cb.value); });
       var _tg = [], _ex = [];
       document.querySelectorAll('.cascade-station-role').forEach(function(sel){
         var r = parseInt(sel.dataset.reach);
@@ -6004,7 +6086,10 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
         stage_evaluations: _num('cascade_stage_evals', s.max_evaluations),
         polish_evaluations: _num('cascade_polish_evals', 0),
         inherit: ((document.getElementById('cascade_inherit') || {}).value) || 'global',
-        load_shape_start: ((document.getElementById('cascade_load_start') || {}).value) || 'observed'};
+        load_shape_start: ((document.getElementById('cascade_load_start') || {}).value) || 'observed',
+        zone_search: ((document.getElementById('cascade_zone_search') || {}).value) || 'separable'};
+      // zone parameters held at their start value in the global stage (key left out when none)
+      if (_zo.length) s.cascade.zone_only = _zo;
       // Deepest level (blank = all levels: key left out, so existing scripts are unchanged)
       var _ml = _num('cascade_max_level', NaN);
       if (!isNaN(_ml) && _ml >= 0) s.cascade.max_level = _ml;
@@ -6066,6 +6151,17 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     lines.push('# budget, recommended); an integer N = stop as soon as N consecutive');
     lines.push('# evaluations fail to improve the best objective (sequential DDS only).');
     lines.push('early_stop_patience = ' + pyRepr(s.early_stop_patience));
+    lines.push('# PDDS (and the cascade\'s separable zone search) convergence stop:');
+    lines.push('# None = OFF (run the full budget); a number = stop when the best');
+    lines.push('# objective (each zone\'s own, in a separable stage) improved by less');
+    lines.push('# than it over the last convergence_window evaluations (None = 2 x');
+    lines.push('# n_parallel). The budget (max evaluations) is then only a cap.');
+    lines.push('convergence_tol = ' + pyRepr(s.convergence_tol));
+    lines.push('convergence_window = ' + pyRepr(s.convergence_window));
+    lines.push('# PDDS: start no evaluation that would not finish before the batch');
+    lines.push('# job\'s time limit (SLURM); the search stops cleanly and --resume');
+    lines.push('# continues it in the next job. No effect outside a batch job.');
+    lines.push('stop_before_job_end = ' + pyRepr(s.stop_before_job_end !== false));
     lines.push('');
     lines.push('# Container runtime selected in the setup report:');
     lines.push('#   "docker"    — local Docker (docker compose up -d first)');
@@ -6079,10 +6175,13 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     lines.push('');
     lines.push('# Number of model evaluations to run concurrently (independent');
     lines.push('# runs; works for Docker and Apptainer). Used by: the sensitivity');
-    lines.push('# stage, algorithm "RANDOM" (independent samples), and');
-    lines.push('# "DDS_PARALLEL" (this many concurrent DDS chains). Plain "DDS"');
+    lines.push('# stage, algorithm "RANDOM" (independent samples), "PDDS" (this');
+    lines.push('# many workers sharing one best) and "DDS_PARALLEL" (this many');
+    lines.push('# concurrent independent DDS chains). Plain "DDS"');
     lines.push('# is sequential, so n_parallel only affects its sensitivity stage.');
-    lines.push('n_parallel = ' + pyRepr(s.n_parallel || 1));
+    lines.push('# (a pack job may set OWQ_N_PARALLEL for this calibration: the cores of');
+    lines.push('# calibrations of the pack that have finished go to the ones still running)');
+    lines.push('n_parallel = int(os.environ.get("OWQ_N_PARALLEL") or ' + pyRepr(s.n_parallel || 1) + ')');
     lines.push('');
     lines.push('# Handling of leftover eval_* folders from a previous run:');
     lines.push('#   None  -> prompt at the terminal (interactive only)');
@@ -6321,6 +6420,8 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     lines.push('        "objective_weights": objective_weights,');
     lines.push('        "random_seed": random_seed,');
     lines.push('        "early_stop_patience": early_stop_patience,');
+    lines.push('        "convergence_tol": convergence_tol,');
+    lines.push('        "convergence_window": convergence_window,');
     lines.push('        "run_sensitivity_first": run_sensitivity_first,');
     lines.push('        "calibration_mode": calibration_mode,');
     lines.push('        "sensitivity_method": sensitivity_method,');
@@ -6351,6 +6452,16 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     lines.push('            print("No results available yet — nothing to report.")');
     lines.push('        sys.exit(0)');
     lines.push('');
+    lines.push('    # A finished calibration leaves CALIBRATION_COMPLETE.txt next to this');
+    lines.push('    # script: a --resume (e.g. a chained batch job) then stops at once.');
+    lines.push('    _done_marker = os.path.join(os.path.dirname(os.path.abspath(__file__)),');
+    lines.push('                                "CALIBRATION_COMPLETE.txt")');
+    lines.push('    if os.path.isfile(_done_marker):');
+    lines.push('        if args.resume:');
+    lines.push('            print(f"This calibration is complete ({_done_marker}) - nothing to "');
+    lines.push('                  "resume. Delete that file to continue it.")');
+    lines.push('            sys.exit(0)');
+    lines.push('        os.remove(_done_marker)');
     lines.push('    container_config = config_integration.get_container_config(model_cfg)');
     lines.push('    obs_config = config_integration.get_observation_config(model_cfg)');
     lines.push('');
@@ -6382,6 +6493,10 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     lines.push('        random_seed=random_seed,');
     lines.push('        # DDS early stop: None = OFF (full budget) | N evaluations.');
     lines.push('        early_stop_patience=early_stop_patience,');
+    lines.push('        # PDDS convergence stop + batch-job time limit.');
+    lines.push('        convergence_tol=convergence_tol,');
+    lines.push('        convergence_window=convergence_window,');
+    lines.push('        stop_before_job_end=stop_before_job_end,');
     lines.push('        run_sensitivity_first=run_sensitivity_first,');
     lines.push('        # Workflow: "sensitivity" | "both" | "calibration".');
     lines.push('        calibration_mode=calibration_mode,');
@@ -6455,7 +6570,14 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     lines.push('    )');
     lines.push('');
     lines.push('    print("\\n" + "=" * 60)');
-    lines.push('    print("CALIBRATION COMPLETE")');
+    lines.push('    _stopped = bool(results.get("stopped_for_time"))');
+    lines.push('    if _stopped:');
+    lines.push('        # PDDS stopped before the batch job\'s time limit: not finished.');
+    lines.push('        print("STOPPED BEFORE THE JOB\'S TIME LIMIT - run again with --resume "');
+    lines.push('              "to continue" + (f" (stage {results.get(\'stopped_stage\')})"');
+    lines.push('                               if results.get("stopped_stage") else ""))');
+    lines.push('    else:');
+    lines.push('        print("CALIBRATION COMPLETE")');
     lines.push('    print("=" * 60)');
     lines.push('    best = results.get("best_objective", "N/A")');
     lines.push('    nevals = results.get("n_evaluations", 0)');
@@ -6464,6 +6586,11 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     lines.push('    if report_path:');
     lines.push('        print(f"Results report: {report_path}")');
     lines.push('        webbrowser.open("file://" + os.path.abspath(report_path))');
+    lines.push('    if _stopped:');
+    lines.push('        # exit code 75 (EX_TEMPFAIL): a chained batch job resumes it');
+    lines.push('        sys.exit(75)');
+    lines.push('    with open(_done_marker, "w") as _f:');
+    lines.push('        _f.write(f"complete: {nevals} evaluations, best {objective_function} {best}\\n")');
     lines.push('');
 
     return lines.join('\n');
@@ -6863,6 +6990,8 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     L.push('#SBATCH --cpus-per-task=' + (s.slurm_cpus || 4) + '               # >= n_parallel');
     L.push('#SBATCH --mem=' + (s.slurm_mem || '16G'));
     L.push('#SBATCH --output=' + (s.slurm_job_name || 'openwq_calib') + '_%j.out');
+    if ((s.chain_jobs || 0) > 0)
+      L.push('#SBATCH --signal=B:USR1@1800                  # 30 min before the limit: submit the follow-up job');
     L.push('set -eo pipefail');   // NOT -u: conda/geotiff activation scripts reference unbound vars (e.g. GEOTIFF_CSV)
     L.push('# HPC_BASE = the root every baked path below is relative to.  The submit');
     L.push('# helper passes it (sbatch --export=ALL,HPC_BASE=...).  If you submit this');
@@ -7029,29 +7158,107 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     L.push('# limit, resubmit the same file with OWQ_RUN_MODE=--resume, e.g.:');
     L.push('#   sbatch --export=ALL,HPC_BASE="$HPC_BASE",OWQ_RUN_MODE=--resume ' + name);
     L.push('RUN_MODE="${OWQ_RUN_MODE:---clean}"');
+    // exit code 75 of a run script = stopped before the job's time limit (not finished)
+    var _chainN = parseInt(s.chain_jobs || 0) || 0;
+    if (_chainN > 0) {
+      var _sbSelf = '$HPC_BASE' + ((HPC && HPC.sbatch_local)
+                     ? _owqRelToRoot(HPC.sbatch_local)
+                     : ('/' + ((HPC && HPC.sbatch_name) || 'calibration.sbatch')));
+      L.push('# ── Automatic follow-up jobs (at most ' + _chainN + ' in all) ──────────────────────');
+      L.push('# When this job ends before the calibration is finished (a run script exits');
+      L.push('# 75 = stopped before the time limit, or the limit is 30 min away), ONE');
+      L.push('# follow-up job is submitted with --resume; it starts when this one ends.');
+      L.push('# A calibration that FAILED is never resubmitted.');
+      L.push('SBATCH_SELF="${OWQ_SBATCH_SELF:-' + _sbSelf + '}"');
+      L.push('CHAIN_LEFT="${OWQ_CHAIN_LEFT:-' + _chainN + '}"');
+      L.push('FOLLOW_UP=""');
+      L.push('resubmit() {');
+      L.push('  [ -n "$FOLLOW_UP" ] && return 0');
+      L.push('  if [ "$CHAIN_LEFT" -le 0 ]; then echo "[chain] no follow-up job left - resubmit by hand with OWQ_RUN_MODE=--resume"; return 0; fi');
+      L.push('  FOLLOW_UP=$(sbatch --parsable --dependency=afterany:$SLURM_JOB_ID --export=ALL,HPC_BASE="$HPC_BASE",OWQ_RUN_MODE=--resume,OWQ_CHAIN_LEFT=$((CHAIN_LEFT-1)),OWQ_SBATCH_SELF="$SBATCH_SELF" "$SBATCH_SELF") \\');
+      L.push('    && echo "[chain] follow-up job $FOLLOW_UP submitted (--resume; $((CHAIN_LEFT-1)) more allowed)" \\');
+      L.push('    || { FOLLOW_UP=""; echo "[chain] follow-up submission FAILED" >&2; }');
+      L.push('  return 0');
+      L.push('}');
+      L.push('trap \'echo "[chain] 30 min to the time limit"; resubmit\' USR1');
+    }
+    L.push('waitpid() {   # wait for one run (also across a trapped signal); exit code -> WRC');
+    L.push('  while :; do');
+    L.push('    wait "$1" && WRC=0 || WRC=$?');
+    L.push('    if [ "$WRC" -gt 128 ] && kill -0 "$1" 2>/dev/null; then continue; fi');
+    L.push('    break');
+    L.push('  done');
+    L.push('}');
     var _pack = (s.submit_mode === 'pack')
       ? (s.sibling_runs || '').split(/\r?\n/).map(function(x){ return x.trim(); })
           .filter(function(x){ return x; })
       : [];
     if (_pack.length) {
       L.push('# PACK: this calibration and the ones below run side by side on this node.');
-      L.push('# Each uses the "Parallel model runs" of its own run script; its log is');
-      L.push('# calibration_run.log next to that run script.');
-      L.push('pids=()');
-      L.push('launch() {   # $1 = run script on the HPC');
-      L.push('  if [ ! -f "$1" ]; then echo "SKIP (not on the HPC - deploy it with steps 3.3+3.4 of its own report): $1" >&2; return; fi');
-      L.push('  ( cd "$(dirname "$1")" && "$PY" "$(basename "$1")" $RUN_MODE ) > "$(dirname "$1")/calibration_run.log" 2>&1 &');
-      L.push('  pids+=($!); echo "started $1 (pid $!)"');
-      L.push('}');
-      L.push('launch "$RUN"');
+      L.push('# Each line: run script | parallel runs while the whole pack runs | the most');
+      L.push('# it may use once others have finished (memory). Without numbers a run uses');
+      L.push('# the "Parallel model runs" of its own run script. On --resume, calibrations');
+      L.push('# that finished (CALIBRATION_COMPLETE.txt) are not started again and their');
+      L.push('# cores go to the others in proportion to their numbers. Each log is');
+      L.push('# calibration_run.log next to its run script.');
+      L.push('NCORES="${SLURM_CPUS_ON_NODE:-$(nproc)}"');
+      L.push('ENTRIES=(');
+      L.push('  "$RUN|' + (s.n_parallel || 1) + '|' + (s.pack_own_max || s.n_parallel || 1) + '"');
       _pack.forEach(function(p){
-        var r = _toHpcRel(p);
-        L.push('launch "' + ((r.charAt(0) === '/') ? r : ('$HPC_BASE/' + r)) + '"');
+        var parts = p.split(/\s+/);
+        var r = _toHpcRel(parts[0]);
+        var pth = (r.charAt(0) === '/') ? r : ('$HPC_BASE/' + r);
+        var w = (parts.length > 1 && parseInt(parts[1]) > 0) ? parseInt(parts[1]) : '';
+        var m = (parts.length > 2 && parseInt(parts[2]) > 0) ? parseInt(parts[2]) : '';
+        L.push('  "' + pth + '|' + w + '|' + m + '"');
       });
-      L.push('rc=0; for p in "${pids[@]}"; do wait "$p" || rc=1; done');
-      L.push('exit $rc');
+      L.push(')');
+      L.push('ACTIVE=(); SUMW=0');
+      L.push('for e in "${ENTRIES[@]}"; do');
+      L.push('  IFS="|" read -r r w m <<< "$e"');
+      L.push('  if [ ! -f "$r" ]; then echo "SKIP (not on the HPC - deploy it with steps 3.3+3.4 of its own report): $r" >&2; continue; fi');
+      L.push('  if [ "$RUN_MODE" = "--resume" ] && [ -f "$(dirname "$r")/CALIBRATION_COMPLETE.txt" ]; then echo "complete, not started again: $r"; continue; fi');
+      L.push('  ACTIVE+=("$e"); [ -n "$w" ] && SUMW=$((SUMW + w))');
+      L.push('done');
+      L.push('if [ ${#ACTIVE[@]} -eq 0 ]; then echo "Every calibration of this pack is complete"; exit 0; fi');
+      L.push('pids=()');
+      L.push('for e in "${ACTIVE[@]}"; do');
+      L.push('  IFS="|" read -r r w m <<< "$e"');
+      L.push('  n=""');
+      L.push('  if [ -n "$w" ] && [ "$SUMW" -gt 0 ]; then');
+      L.push('    n=$(( w * NCORES / SUMW )); [ -n "$m" ] && [ "$n" -gt "$m" ] && n=$m; [ "$n" -lt 1 ] && n=1');
+      L.push('  fi');
+      L.push('  ( cd "$(dirname "$r")" && OWQ_N_PARALLEL="$n" "$PY" "$(basename "$r")" $RUN_MODE ) > "$(dirname "$r")/calibration_run.log" 2>&1 &');
+      L.push('  pids+=($!); echo "started $r (pid $!, parallel runs ${n:-as in its run script})"');
+      L.push('done');
     } else {
-      L.push('"$PY" "$(basename "$RUN")" $RUN_MODE');
+      L.push('"$PY" "$(basename "$RUN")" $RUN_MODE &');
+      L.push('pids=($!)');
+    }
+    L.push('crash=0; stopped=0');
+    L.push('for p in "${pids[@]}"; do');
+    L.push('  waitpid "$p"');
+    L.push('  case "$WRC" in 0) ;; 75) stopped=1 ;; *) crash=1; echo "run (pid $p) ended with exit code $WRC" >&2 ;; esac');
+    L.push('done');
+    if (_chainN > 0) {
+      L.push('if [ "$crash" = 1 ]; then');
+      L.push('  echo "A calibration FAILED - no follow-up job (see its log)" >&2');
+      L.push('  [ -n "$FOLLOW_UP" ] && scancel "$FOLLOW_UP" && echo "[chain] follow-up job $FOLLOW_UP cancelled"');
+      L.push('  exit 1');
+      L.push('fi');
+      L.push('if [ "$stopped" = 1 ]; then');
+      L.push('  echo "Stopped before the time limit - continuing in a follow-up job (--resume)"');
+      L.push('  resubmit');
+      L.push('  [ -n "$FOLLOW_UP" ] && exit 0');
+      L.push('  exit 75');
+      L.push('fi');
+      L.push('[ -n "$FOLLOW_UP" ] && scancel "$FOLLOW_UP" && echo "[chain] everything finished: follow-up job $FOLLOW_UP cancelled"');
+      L.push('echo "Calibration(s) of this job complete"');
+      L.push('exit 0');
+    } else {
+      L.push('[ "$crash" = 1 ] && exit 1');
+      L.push('if [ "$stopped" = 1 ]; then echo "Stopped before the time limit - resubmit with OWQ_RUN_MODE=--resume"; exit 75; fi');
+      L.push('exit 0');
     }
     L.push('');
     return L.join('\n');
@@ -7567,6 +7774,11 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
       L.push('# <-- EDIT: load the SAME python your job uses, e.g.');
       L.push('# module load python && source "$HPC_BASE/calib_venv/bin/activate"');
     }
+    L.push('# ...and, as the job does, the venv step 3.2 built when nothing else was');
+    L.push('# activated (the report needs pandas/numpy/plotly from it).');
+    L.push('if [ -z "${VIRTUAL_ENV:-}" ] && [ -z "${CONDA_PREFIX:-}" ] && [ -f "$HPC_BASE/calib_venv/bin/activate" ]; then');
+    L.push('  source "$HPC_BASE/calib_venv/bin/activate"');
+    L.push('fi');
     L.push('# Use the calibration_lib + config_support_lib SHIPPED with the run (version-');
     L.push('# locked), falling back to your HPC openWQ clone only if the bundle is absent.');
     L.push('OWQ_BUNDLE="$HPC_BASE/_owq_calib_code"');
@@ -7983,7 +8195,8 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
 
   // (early_stop_enabled: the DDS early-stop tick has no form-* class, so bind
   // it here so the script preview refreshes when it is toggled.)
-  ['reach_ids', 'compartments', 'early_stop_enabled'].forEach(function(id) {
+  ['reach_ids', 'compartments', 'early_stop_enabled', 'convergence_enabled',
+   'stop_before_job_end'].forEach(function(id) {
     var el = document.getElementById(id);
     if (el) {
       // 'change' covers <select multiple>; 'input' covers text fields.

@@ -784,3 +784,64 @@ values multiply the load rows of the zone's own cells instead of a per-cell map
 every land unit (all land compartments) and every reach that drains to its station.
 The objective of a stage is pooled over the stations of
 that level; `wq_zones/cascade_summary.json` holds the per-station values.
+
+**Zone search** (`cascade["zone_search"]`, report: *Search of a level's zones*).
+`"pooled"` (the default of older scripts) runs one search over every zone value of
+the level, scored on the level's stations pooled. `"separable"` (the report's
+default) uses that the zones of a level drain to different stations and none is
+upstream of another: every run carries a candidate for EVERY zone of the level, and
+each zone keeps its values when its OWN station's objective improves
+(`SeparableParallelDDS`). One run therefore advances all zones of the level, and a
+low-concentration station counts as much as a high one. The combined best (blocks
+taken from different runs) is run once at the end of the stage, so its series and
+fit are on disk. Each evaluation writes `station_objectives.json` (the per-station
+objective), which also lets `--resume` rebuild every zone's best. A zone whose
+parameters reach no load row (e.g. smaller than the land units that carry the
+loads) cannot change anything: make its station a *validation* station.
+
+**Zones only** (`cascade["zone_only"]`, report: tick *zones only* next to a zone
+parameter): the parameter is held at its initial value in the global stage and is
+free per zone in the level stages - e.g. the annual load scale when per-class load
+coefficients set the global magnitudes (otherwise the scale could undo bounds put
+on the class coefficients).
+
+For LISFLOOD, whose HDF5 output holds only the river cells it was asked to write,
+the zone values of the load scale also multiply the zone's load rows (a per-cell map
+built from the output's cell ids would not reach the land cells holding the loads).
+
+## 12. Parallel DDS with a shared best (PDDS), convergence stop, batch-job time limit
+
+`algorithm = "PDDS"` (report: *DDS parallel, shared best*) runs `n_parallel` model
+runs at once; every run, as soon as it is scored, perturbs the CURRENT BEST of the
+whole search (the parallel DDS of OSTRICH), with the DDS perturbation schedule over
+the whole budget. The first wave is the initial point plus random starts. Compare
+`DDS_PARALLEL`, whose chains never share (each gets `max_evaluations / n_parallel`
+steps): with long model runs and few rounds PDDS converges much further for the
+same cost. Runs finish in any order, so a PDDS search is reproducible in
+distribution, not bit for bit.
+
+* **Convergence stop** (`convergence_tol`, `convergence_window`; report:
+  *Convergence stop*): the search ends when the best objective (each zone's own, in
+  a separable stage) improved by less than `convergence_tol` over the last
+  `convergence_window` evaluations (default 2 x `n_parallel`). The evaluation
+  budget is then only a cap. A converged search is complete: `--resume` does not
+  top it up.
+* **Batch-job time limit** (`stop_before_job_end`, on by default): on SLURM no run
+  is started that, judging by the runs so far (their 90th percentile), would not
+  finish before the job's end (`SLURM_JOB_END_TIME`, else `squeue`; or
+  `OWQ_JOB_END_EPOCH`) minus `OWQ_JOB_END_RESERVE_MIN` (45) minutes for the
+  end-of-stage work. The search then stops cleanly, writes
+  `results/STOPPED_FOR_TIME.txt`, the cascade stops after that stage, and the run
+  script exits with code 75. `--resume` continues it (and removes the marker); the
+  perturbation schedule continues where it stopped.
+* **Follow-up jobs** (report, Execution tab: *Automatic follow-up jobs*): the
+  `.sbatch` submits ONE follow-up job with `--resume` when it ends before the
+  calibration is finished (exit 75, or 30 min before the wall limit through
+  `#SBATCH --signal=B:USR1@1800`), at most N in all; a calibration that failed is
+  never resubmitted. A finished run script writes `CALIBRATION_COMPLETE.txt` next to
+  itself; a later `--resume` then stops at once.
+* **Pack jobs**: each line of *Run scripts of the other calibrations* may end with
+  `WORKERS MAX` - its parallel runs while the whole pack runs, and the most it may
+  use (memory) once others have finished. Every job gives the cores of the finished
+  calibrations to the ones still running (`OWQ_N_PARALLEL` overrides `n_parallel`
+  of a run script).

@@ -32,6 +32,16 @@ by ``ParameterHandler._apply_ss_loads``). Results of the last stage are copied t
     min_obs (20), target_reaches [..], excluded_reaches [..],
     zone_parameters [names], global_evaluations, stage_evaluations,
     polish_evaluations (0 = none), inherit ("global" | "upstream" | "downstream_most"),
+    zone_only [names]: zone parameters held at their initial value in the global
+    stage (free per zone in the level stages), e.g. the annual load scale when
+    per-class load coefficients carry the global magnitudes;
+    zone_search ("pooled" | "separable"): how a level stage searches its zones.
+    "pooled" (default) = one search over every zone value of the level, scored
+    on the pooled objective of the level's stations; "separable" = the zones of
+    a level drain to different stations and none is upstream of another, so
+    every run carries a candidate for every zone and each zone keeps its values
+    by its OWN station's objective (SeparableParallelDDS; one run advances all
+    zones of the level). The global and polish stages always search pooled.
     load_shape_start ("observed" | "global"): where each zone's monthly load
     multipliers start; "observed" (default) follows the observed seasonal cycle
     at the zone's station (see :func:`_observed_load_start`)
@@ -75,11 +85,18 @@ def zone_eligible(param: Dict[str, Any]) -> bool:
     return any(ft.startswith(x) for x in _ZONE_ELIGIBLE_PREFIXES)
 
 
-def _row_zoned(param: Dict[str, Any]) -> bool:
+def _row_zoned(param: Dict[str, Any], scale_rows: bool = False) -> bool:
     """Load-shape parameters: their zone values multiply the load rows of the
     zone's cells (time-varying), not a per-cell map. The global parameter stays
-    in the run as the value of every cell outside the zones being set."""
-    return str(param.get("file_type", "")).startswith("ss_seasonal_")
+    in the run as the value of every cell outside the zones being set.
+
+    ``scale_rows``: the annual load scale (``ss_csv_scale``, e.g. S0 of the
+    harmonic shape) goes the same way. Used for LISFLOOD, whose HDF5 output
+    holds only the river cells it was asked to write: a per-cell map (built from
+    the output's cell ids) cannot reach the land cells that receive the loads,
+    while every load row carries its cell id."""
+    ft = str(param.get("file_type", ""))
+    return ft.startswith("ss_seasonal_") or (scale_rows and ft == "ss_csv_scale")
 
 
 def _untag(name: str):
@@ -203,13 +220,39 @@ def _best_params(stage_dir: Path) -> Dict[str, float]:
 
 
 def _stage_done(stage_dir: Path) -> bool:
-    return (stage_dir / "results" / "best_parameters.json").is_file()
+    # a stage cut short by the batch job's time limit is NOT done: --resume continues it
+    return ((stage_dir / "results" / "best_parameters.json").is_file()
+            and not (stage_dir / "results" / "STOPPED_FOR_TIME.txt").is_file())
+
+
+class _StoppedForTime(Exception):
+    """A stage stopped before the batch job's time limit: end the cascade here
+    (the stages after it need its values); --resume continues."""
 
 
 # ---------------------------------------------------------------------------
 # main entry
 # ---------------------------------------------------------------------------
 def run_cascade(**call) -> Dict[str, Any]:
+    """Run the cascade (see the module docstring). When a stage stops before the
+    batch job's time limit, the cascade ends there and reports it; a --resume
+    continues that stage and the ones after it."""
+    work_dir = Path(call["calibration_work_dir"])
+    try:
+        return _run_cascade(**call)
+    except _StoppedForTime as e:
+        logger.warning("Cascade: stage %s stopped before the job's time limit - resubmit "
+                       "with --resume to continue it and the stages after it", e)
+        for h in list(logging.getLogger().handlers):
+            if isinstance(h, logging.FileHandler) and str(getattr(h, "baseFilename", "")).endswith(
+                    os.sep + "cascade.log") and str(work_dir) in str(h.baseFilename):
+                logging.getLogger().removeHandler(h)
+        return {"best_params": {}, "best_objective": None, "stopped_for_time": True,
+                "stopped_stage": str(e), "results_dir": str(work_dir / "results"),
+                "n_evaluations": 0}
+
+
+def _run_cascade(**call) -> Dict[str, Any]:
     try:
         from .calibration_driver import run_calibration
     except ImportError:                              # pragma: no cover
@@ -234,6 +277,8 @@ def run_cascade(**call) -> Dict[str, Any]:
     model_cfg = call.get("model_config")
     network_cfg = chain[-1] if chain else model_cfg
     network_index = (len(chain) - 1) if chain else 0
+    # LISFLOOD: zone load scales multiply the zone's load rows (see _row_zoned)
+    _scale_rows = str((network_cfg or {}).get("hostmodel") or "").lower() == "lisflood"
 
     # ── zones ──
     obs_csv = str(work_dir / "calibration_observations.csv")
@@ -338,7 +383,7 @@ def run_cascade(**call) -> Dict[str, Any]:
         tagged with its parent (``regionalize_of`` or ``zone_of``) and its zone
         (``subparam_key``). Rates and the load scale become per-cell maps on the
         zone tables; load-shape parameters become row multipliers of the zone."""
-        if _row_zoned(p):
+        if _row_zoned(p, _scale_rows):
             path = dict(p.get("path") or {})
             subs = []
             for z, (lo, hi) in classes.items():
@@ -400,7 +445,8 @@ def run_cascade(**call) -> Dict[str, Any]:
         return (f"cascade stage {k}/{n_stages_total} · {what} · stations "
                 + ", ".join(str(r) for r in reach_ids))
 
-    def _stage_call(stage_dir: Path, stage_params, fixed, reach_ids, n_evals, label, start_values=None):
+    def _stage_call(stage_dir: Path, stage_params, fixed, reach_ids, n_evals, label, start_values=None,
+                    groups=None):
         # the reports rebuild a stage from this file (its own parameter set)
         stage_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -436,7 +482,16 @@ def run_cascade(**call) -> Dict[str, Any]:
             except OSError as e:
                 logger.debug(f"cascade: stage re-prepares observations ({e})")
         c.pop("cascade", None)
-        return run_calibration(**c)
+        c.pop("separable_groups", None)
+        if groups:
+            c["separable_groups"] = groups
+        out = run_calibration(**c)
+        if isinstance(out, dict) and out.get("stopped_for_time"):
+            summary["stopped_for_time"] = stage_dir.name
+            _save_summary()
+            raise _StoppedForTime(stage_dir.name)
+        summary.pop("stopped_for_time", None)
+        return out
 
     # ── stage 0: global ──
     n_global = int(cfg.get("global_evaluations") or call.get("max_evaluations") or 100)
@@ -448,7 +503,13 @@ def run_cascade(**call) -> Dict[str, Any]:
         logger.info("CASCADE STAGE 00: global calibration (%d parameters, stations %s)",
                     len(params), all_stations)
         logger.info("=" * 60)
-        _stage_call(g_dir, params, [], all_stations, n_global, "global")
+        zone_only = {str(n) for n in (cfg.get("zone_only") or [])}
+        g_free = [p for p in params if p["name"] not in zone_only]
+        g_fixed = [{**p, "value": float(p["initial"])} for p in params if p["name"] in zone_only]
+        if g_fixed:
+            logger.info("Cascade stage 00: held at their start value (zones only): %s",
+                        ", ".join(f"{p['name']}={p['value']:g}" for p in g_fixed))
+        _stage_call(g_dir, g_free, g_fixed, all_stations, n_global, "global")
     global_best = _best_params(g_dir)
     summary["stages"].append({"stage": "stage_00_global", "level": 0, "zones": [],
                               "stations": all_stations, "best": global_best,
@@ -522,7 +583,7 @@ def run_cascade(**call) -> Dict[str, Any]:
         # load-shape parameters keep their global value as the base of the
         # cells outside the zones being set (the per-cell maps use a DEFAULT)
         fixed: List[Dict[str, Any]] = [dict(f) for f in global_fixed
-                                       if f["name"] not in zone_values or _row_zoned(f)]
+                                       if f["name"] not in zone_values or _row_zoned(f, _scale_rows)]
         for p in zone_params:
             gval = float(global_best.get(p["name"], p["initial"]))
             lo, hi = float(p["bounds"][0]), float(p["bounds"][1])
@@ -546,7 +607,14 @@ def run_cascade(**call) -> Dict[str, Any]:
             logger.info("CASCADE STAGE %02d: level %d, zones %s, stations %s, %d free values",
                         stage_no, level, zone_ids, stations, len(free))
             logger.info("=" * 60)
-            _stage_call(stage_dir, free, fixed, stations, n_stage, f"level{level}")
+            groups = None
+            if str(cfg.get("zone_search", "pooled")).lower() == "separable":
+                groups = {station_of[z]: [s["name"] for s in free if int(s["subparam_key"]) == z]
+                          for z in zone_ids}
+                logger.info("Cascade stage %02d: separable search, %d zones x %s values, each "
+                            "scored at its own station", stage_no, len(groups),
+                            "/".join(sorted({str(len(v)) for v in groups.values()})))
+            _stage_call(stage_dir, free, fixed, stations, n_stage, f"level{level}", groups=groups)
         best = _best_params(stage_dir)
         for s in free:
             if s["name"] in best:
@@ -569,7 +637,7 @@ def run_cascade(**call) -> Dict[str, Any]:
     if zone_params and n_polish > 0 and all_levels_run:
         stage_dir = work_dir / f"stage_{stage_no:02d}_polish"
         free, fixed = [], [dict(f) for f in global_fixed
-                           if f["name"] not in zone_values or _row_zoned(f)]
+                           if f["name"] not in zone_values or _row_zoned(f, _scale_rows)]
         for p in zone_params:
             gval = float(global_best.get(p["name"], p["initial"]))
             lo, hi = float(p["bounds"][0]), float(p["bounds"][1])
