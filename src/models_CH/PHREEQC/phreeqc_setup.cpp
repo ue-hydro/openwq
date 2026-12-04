@@ -60,14 +60,67 @@ void OpenWQ_CH_model::phreeqc_setup(
     // PhreeqcRM splits its cells over the threads requested in the master file
     // (COMPUTATIONAL_SETTINGS > USE_NUM_THREADS). It was fixed at one thread
     // because calc_dens() crashed with several; density and saturation are now
-    // set by OpenWQ before every RunCells (UseSolutionDensityVolume(false)), so
+    // set by OpenWQ before the first RunCells (UseSolutionDensityVolume(false)), so
     // PHREEQC no longer computes them.
-    int nthreads = std::max(1, OpenWQ_wqconfig.get_num_threads_requested());
+    // Threads. Without COMPUTATIONAL_SETTINGS > PHREEQC_NUM_THREADS (the default), PhreeqcRM takes the
+    // USE_NUM_THREADS threads and OpenWQ's own loops (transport, sources, output) run on one: in a PHREEQC run they
+    // are a small share of the time, and their threads only add overhead (an EQ basin of 75 reaction cells ran in
+    // 55 s instead of 77 s with 8 threads; the results do not depend on the threads). With PHREEQC_NUM_THREADS given,
+    // PhreeqcRM takes those and OpenWQ's own loops keep USE_NUM_THREADS.
+    const bool split_default = OpenWQ_wqconfig.phreeqc_num_threads <= 0;
+    int nthreads = std::max(1, split_default ? OpenWQ_wqconfig.get_num_threads_requested()
+                                             : OpenWQ_wqconfig.phreeqc_num_threads);
+    // PhreeqcRM refuses more threads than reaction cells (CreateMapping fails, and the run then crashed). The cells
+    // that react are those of the compartments with a reaction block in BIOGEOCHEMISTRY_CONFIGURATION (setIC_phreeqc
+    // leaves the others out); when none has one, every cell runs. Cap the threads at that number.
+    {
+        int n_react = 0;
+        const json& bgc_all = OpenWQ_json.Config["BIOGEOCHEMISTRY_CONFIGURATION"];
+        for (unsigned int icmp = 0; icmp < OpenWQ_hostModelconfig.get_num_HydroComp(); icmp++) {
+            const std::string cname = OpenWQ_hostModelconfig.get_HydroComp_name_at(icmp);
+            if (!bgc_all.is_object() || !bgc_all.contains(cname)) continue;
+            bool reactive = false;
+            for (const char* blk : {"EQUILIBRIUM_PHASES", "EXCHANGE", "SURFACE", "GAS_PHASE", "SOLID_SOLUTIONS", "KINETICS"})
+                if (bgc_all[cname].contains(blk) && bgc_all[cname][blk].is_number()
+                        && bgc_all[cname][blk].get<int>() >= 0) reactive = true;
+            if (reactive)
+                n_react += OpenWQ_hostModelconfig.get_HydroComp_num_cells_x_at(icmp)
+                         * OpenWQ_hostModelconfig.get_HydroComp_num_cells_y_at(icmp)
+                         * OpenWQ_hostModelconfig.get_HydroComp_num_cells_z_at(icmp);
+        }
+        const int n_run = (n_react > 0 && n_react < nxyz) ? n_react : nxyz;
+        if (nthreads > n_run) {
+            std::string m = "<OpenWQ> PHREEQC: " + std::to_string(nthreads) + " threads requested for "
+                + std::to_string(n_run) + " reaction cells: PhreeqcRM runs with " + std::to_string(n_run) + " threads";
+            OpenWQ_output.ConsoleLog(OpenWQ_wqconfig, m, true, true);
+            nthreads = std::max(1, n_run);
+        }
+    }
     std::string msg_string = "<OpenWQ> PHREEQC: Creating PhreeqcRM with nxyz=" + std::to_string(nxyz)
         + ", nthreads=" + std::to_string(nthreads);
     OpenWQ_output.ConsoleLog(OpenWQ_wqconfig, msg_string, true, true);
+    if (split_default && OpenWQ_wqconfig.get_num_threads_requested() > 1) {
+        OpenWQ_wqconfig.set_num_threads_requested(1);
+        msg_string = "<OpenWQ> PHREEQC: OpenWQ's own loops run on 1 thread, PhreeqcRM on " + std::to_string(nthreads)
+            + " (set COMPUTATIONAL_SETTINGS > PHREEQC_NUM_THREADS to choose both)";
+        OpenWQ_output.ConsoleLog(OpenWQ_wqconfig, msg_string, true, true);
+    }
 
     OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm = std::unique_ptr<PhreeqcRM>(new PhreeqcRM(nxyz, nthreads));
+
+    // Load rebalancing between the threads of PhreeqcRM (COMPUTATIONAL_SETTINGS PHREEQC_REBALANCE_FRACTION, default
+    // PhreeqcRM's 0.5, and PHREEQC_REBALANCE_BY_CELL, default false: by the time of each thread). PhreeqcRM's own
+    // default, by the time of each cell, misjudged the load with few cells per thread (8 threads no faster than 4 in
+    // a basin of 21 reaction cells). Speed only: a cell gives the same result on any thread.
+    if (OpenWQ_wqconfig.phreeqc_rebalance_fraction >= 0.0)
+        OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->SetRebalanceFraction(OpenWQ_wqconfig.phreeqc_rebalance_fraction);
+    OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->SetRebalanceByCell(OpenWQ_wqconfig.phreeqc_rebalance_by_cell == 1);
+    if (nthreads > 1) {
+        msg_string = "<OpenWQ> PHREEQC: load rebalancing fraction "
+            + std::to_string(OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->GetRebalanceFraction())
+            + ", by " + (OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->GetRebalanceByCell() ? "cell" : "thread");
+        OpenWQ_output.ConsoleLog(OpenWQ_wqconfig, msg_string, true, true);
+    }
 
 
     try {
@@ -138,6 +191,11 @@ void OpenWQ_CH_model::phreeqc_setup(
     // uses them to move the charge, H and O carried by the mobile components
     // (must be set before FindComponents).
     OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->SetSpeciesSaveOn(true);
+
+    // OpenWQ never reads the selected output of PhreeqcRM (CALCULATE_VALUES are evaluated in a separate IPhreeqc,
+    // phreeqc_calc_value). With it on (the PhreeqcRM default) every thread runs a dummy SOLUTION before each RunCells
+    // to lay out the selected-output columns.
+    OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->SetSelectedOutputOn(false);
 
     // FindComponents must be called on the production PhreeqcRM instance
     int ncomp = OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->FindComponents();

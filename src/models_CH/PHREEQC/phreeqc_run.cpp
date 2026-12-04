@@ -8,6 +8,29 @@
 #include <map>
 #include <unistd.h>  // for getcwd
 #include <climits>   // for PATH_MAX
+#include <chrono>
+
+// Optional profile of the PHREEQC step (environment variable OPENWQ_PHREEQC_TIMING set): wall time spent before
+// RunCells (OpenWQ preparation and the PhreeqcRM getters it calls), in the PhreeqcRM setters, in RunCells, in the
+// getters after it, and in the conversion back to OpenWQ masses. Printed to stderr every 1000 steps and at exit.
+namespace {
+struct PhreeqcTiming {
+    bool on = std::getenv("OPENWQ_PHREEQC_TIMING") != nullptr;
+    long n = 0;
+    double pre = 0, set = 0, run = 0, get = 0, post = 0;
+    void print(const char* when) const {
+        if (!on || n == 0) return;
+        const double tot = pre + set + run + get + post;
+        std::fprintf(stderr, "PHREEQC_TIMING %s steps %ld total %.3f s | pre %.3f set %.3f runcells %.3f get %.3f post %.3f"
+                     " | runcells share %.1f%%\n", when, n, tot, pre, set, run, get, post, tot > 0 ? 100.0 * run / tot : 0.0);
+    }
+    ~PhreeqcTiming() { print("final"); }
+};
+PhreeqcTiming phreeqc_timing;
+inline double phreeqc_now() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}
 
 // Host dependency names are matched without regard to case: the module JSON is
 // upper-cased when read ("Tsoil_K" arrives as "TSOIL_K"), the host registers
@@ -448,6 +471,8 @@ void OpenWQ_CH_model::phreeqc_run(
     OpenWQ_wqconfig& OpenWQ_wqconfig,
     OpenWQ_output& OpenWQ_output){
 
+    const double t_start = phreeqc_now();
+    double t_set0 = 0, t_run0 = 0, t_get0 = 0, t_post0 = 0;
     std::vector<double> c, volumes, temperatures, pressures;
     int nxyz;
     int nx, ny, nz;
@@ -478,6 +503,8 @@ void OpenWQ_CH_model::phreeqc_run(
         OpenWQ_output.ConsoleLog(OpenWQ_wqconfig, msg_string, true, true);
     }
 
+    auto& P = *OpenWQ_wqconfig.CH_model->PHREEQC;
+
     // Use nc (actual PhreeqcRM component count) for sizing
     c.resize(nxyz * nc);
 
@@ -486,9 +513,12 @@ void OpenWQ_CH_model::phreeqc_run(
     // component (H, Charge, and any ion openWQ does not transport) would be
     // pushed to PHREEQC as 0 by SetConcentrations, destroying the water and
     // charge balance and guaranteeing the geochemical solve fails to converge.
-    OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->GetConcentrations(c);
-
-    auto& P = *OpenWQ_wqconfig.CH_model->PHREEQC;
+    // Nothing changes PhreeqcRM between two steps, so the concentrations read
+    // after the previous RunCells are the current ones (the first step reads them).
+    if (P.after_run_valid && P.c_after_run.size() == c.size())
+        c = P.c_after_run;
+    else
+        OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->GetConcentrations(c);
     if (!P.coupling_ready)
         phreeqc_prepare_coupling(OpenWQ_json, OpenWQ_hostModelconfig, OpenWQ_wqconfig, OpenWQ_output);
     const auto& cell_is_active = P.cell_active;
@@ -501,8 +531,11 @@ void OpenWQ_CH_model::phreeqc_run(
     const unsigned int n_mob = P.mobile_species.size();
     std::vector<double> carry_h(n_mob * nxyz, 0.0), carry_o(n_mob * nxyz, 0.0), carry_z(n_mob * nxyz, 0.0);
     {
-        std::vector<double> sc;
-        P.phreeqcrm->GetSpeciesConcentrations(sc);
+        // species after the previous RunCells (read then, unchanged since)
+        std::vector<double> sc_read;
+        if (!(P.after_run_valid && !P.sc_after_run.empty()))
+            P.phreeqcrm->GetSpeciesConcentrations(sc_read);
+        const std::vector<double>& sc = (P.after_run_valid && !P.sc_after_run.empty()) ? P.sc_after_run : sc_read;
         const size_t nsp = P.phreeqcrm->GetSpeciesCount();
         const bool have_sc = (sc.size() == nsp * (size_t)nxyz);
         for (unsigned int m = 0; m < n_mob && m < P.carriers.size(); m++) {
@@ -895,6 +928,7 @@ void OpenWQ_CH_model::phreeqc_run(
     }
     if (OpenWQ_wqconfig.debug_mode) OpenWQ_output.ConsoleLog(OpenWQ_wqconfig, msg_string, true, true);
 
+    t_set0 = phreeqc_now();
     OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->SetPressure(pressures);
     OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->SetTemperature(temperatures);
     OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->SetConcentrations(c);
@@ -906,14 +940,18 @@ void OpenWQ_CH_model::phreeqc_run(
     // with actual volumes (millions of liters) causes PHREEQC convergence failures.
     // OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->SetRepresentativeVolume(volumes);
 
-    // Set fixed density and saturation to avoid calc_dens() crash
-    std::vector<double> density(nxyz, 1.0);  // 1.0 kg/L
-    std::vector<double> saturation(nxyz, 1.0);  // Fully saturated
-    OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->SetDensityUser(density);
-    OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->SetSaturationUser(saturation);
+    // Set fixed density and saturation to avoid calc_dens() crash. They are the
+    // same in every step and PhreeqcRM never changes them: set once.
+    if (!P.density_saturation_set) {
+        std::vector<double> density(nxyz, 1.0);  // 1.0 kg/L
+        std::vector<double> saturation(nxyz, 1.0);  // Fully saturated
+        OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->SetDensityUser(density);
+        OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->SetSaturationUser(saturation);
 
-    // CRITICAL: Tell PhreeqcRM to use user-provided density, not calculate internally
-    OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->UseSolutionDensityVolume(false);
+        // CRITICAL: Tell PhreeqcRM to use user-provided density, not calculate internally
+        OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->UseSolutionDensityVolume(false);
+        P.density_saturation_set = true;
+    }
 
     msg_string = "<OpenWQ> PHREEQC: About to call RunCells with timestep="
         + std::to_string(OpenWQ_hostModelconfig.get_time_step()) + " s";
@@ -924,6 +962,7 @@ void OpenWQ_CH_model::phreeqc_run(
     // ignored and "RunCells succeeded" was logged unconditionally, hiding
     // non-convergence failures (which then propagated as garbage/zeros).
     int phreeqc_runcells_status = 0;
+    t_run0 = phreeqc_now();
     if (OpenWQ_hostModelconfig.get_time_step() != 0) {
         phreeqc_runcells_status = OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->RunCells();
     }
@@ -939,7 +978,12 @@ void OpenWQ_CH_model::phreeqc_run(
     }
 
     // Get updated concentrations from PHREEQC (in mol/kgw)
+    t_get0 = phreeqc_now();
     OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->GetConcentrations(c);
+    // Keep this state (and its species) for the start of the next step
+    P.c_after_run = c;
+    P.phreeqcrm->GetSpeciesConcentrations(P.sc_after_run);
+    P.after_run_valid = true;
     msg_string = "<OpenWQ> PHREEQC: GetConcentrations succeeded, c.size()=" + std::to_string(c.size());
     if (OpenWQ_wqconfig.debug_mode) OpenWQ_output.ConsoleLog(OpenWQ_wqconfig, msg_string, true, true);
 
@@ -949,10 +993,10 @@ void OpenWQ_CH_model::phreeqc_run(
     // from a solution (concentration 0) give 0, not 10^0 (PhreeqcRM fills their
     // log10 molality with 0).
     if (!P.diagnostics.empty()) {
-        std::vector<double> lm, lg, sc;
+        std::vector<double> lm, lg;
         P.phreeqcrm->GetSpeciesLog10Molalities(lm);
         P.phreeqcrm->GetSpeciesLog10Gammas(lg);
-        P.phreeqcrm->GetSpeciesConcentrations(sc);
+        const std::vector<double>& sc = P.sc_after_run;
         const size_t nsp = P.phreeqcrm->GetSpeciesCount();
         const bool ok = lm.size() == nsp * (size_t)nxyz && lg.size() == lm.size() && sc.size() == lm.size();
         for (const auto& d : P.diagnostics) {
@@ -973,6 +1017,7 @@ void OpenWQ_CH_model::phreeqc_run(
         }
     }
 
+    t_post0 = phreeqc_now();
     msg_string = "<OpenWQ> PHREEQC DEBUG: mobile_species.size()=" + std::to_string(OpenWQ_wqconfig.CH_model->PHREEQC->mobile_species.size())
         + ", num_chem=" + std::to_string(OpenWQ_wqconfig.CH_model->PHREEQC->num_chem)
         + ", num_chem_to_use=" + std::to_string(num_chem_to_use);
@@ -1067,4 +1112,14 @@ void OpenWQ_CH_model::phreeqc_run(
         if (OpenWQ_wqconfig.debug_mode) OpenWQ_output.ConsoleLog(OpenWQ_wqconfig, msg_string, true, true);
     }
 
+    if (phreeqc_timing.on) {
+        const double t_end = phreeqc_now();
+        phreeqc_timing.n++;
+        phreeqc_timing.pre += t_set0 - t_start;
+        phreeqc_timing.set += t_run0 - t_set0;
+        phreeqc_timing.run += t_get0 - t_run0;
+        phreeqc_timing.get += t_post0 - t_get0;
+        phreeqc_timing.post += t_end - t_post0;
+        if (phreeqc_timing.n % 1000 == 0) phreeqc_timing.print("partial");
+    }
 }

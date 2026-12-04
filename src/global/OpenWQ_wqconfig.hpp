@@ -413,6 +413,12 @@ class OpenWQ_wqconfig
         // relative tolerance leaves integration errors of ~0.1-1 % in batch tests (verification
         // case 3); 1e-6 reproduces the numerical reference to ~1e-5.
         double sundials_reltol = 1e-2;
+        // PhreeqcRM parallel settings (COMPUTATIONAL_SETTINGS, optional): threads of PhreeqcRM (-1: USE_NUM_THREADS,
+        // and OpenWQ's own loops then run on 1 thread), fraction of the load rebalanced between its threads after each
+        // RunCells (< 0: PhreeqcRM default, 0.5), rebalancing by the time of each cell (1) or of each thread (0, and -1)
+        int phreeqc_num_threads = -1;
+        double phreeqc_rebalance_fraction = -1.0;
+        int phreeqc_rebalance_by_cell = -1;
         double sundials_abstol = 1e-4;     // g (chemass) per cell
 
         // chemicals, compartments and cells/elements to export
@@ -892,6 +898,13 @@ class OpenWQ_wqconfig::CH_model_::PHREEQC_{
     std::vector<diagnostic_comp> diagnostics;
     std::vector<char> is_diagnostic;                      // [component]
     int species_Hplus = -1;
+
+    // State of PhreeqcRM after the last RunCells: component and species concentrations (phreeqc_run reads them
+    // after RunCells and, unchanged, at the start of the next step) and whether the constant density and saturation
+    // have been set (they are 1 in every cell and PhreeqcRM never changes them)
+    std::vector<double> c_after_run, sc_after_run;
+    bool after_run_valid = false;
+    bool density_saturation_set = false;
 
     // PHREEQC
     std::unique_ptr<PhreeqcRM> phreeqcrm;
