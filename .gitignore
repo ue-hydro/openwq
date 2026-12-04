@@ -31,3 +31,12 @@ supporting_scripts/Calibration/century_basins_scripts/
 
 # User-specific config template copies (keep only the original template)
 supporting_scripts/1_Model_Config/model_config_template_test.py
+# In-source builds (cmake -DHOST_MODEL_TARGET=... . && make)
+/CMakeCache.txt
+/CMakeFiles/
+/Makefile
+/cmake_install.cmake
+/bin/
+/bin_*/
+/work_cmake*
+*.mod
