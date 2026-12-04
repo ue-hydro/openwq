@@ -60,7 +60,7 @@ void OpenWQ_CH_model::phreeqc_setup(
     // PhreeqcRM splits its cells over the threads requested in the master file
     // (COMPUTATIONAL_SETTINGS > USE_NUM_THREADS). It was fixed at one thread
     // because calc_dens() crashed with several; density and saturation are now
-    // set by OpenWQ before every RunCells (UseSolutionDensityVolume(false)), so
+    // set by OpenWQ before the first RunCells (UseSolutionDensityVolume(false)), so
     // PHREEQC no longer computes them.
     // COMPUTATIONAL_SETTINGS > PHREEQC_NUM_THREADS sets the threads of PhreeqcRM apart from those of OpenWQ's own
     // loops (USE_NUM_THREADS, used when it is absent).
@@ -181,6 +181,10 @@ void OpenWQ_CH_model::phreeqc_setup(
     // (must be set before FindComponents).
     OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->SetSpeciesSaveOn(true);
 
+    // OpenWQ never reads the selected output of PhreeqcRM (CALCULATE_VALUES are evaluated in a separate IPhreeqc,
+    // phreeqc_calc_value). With it on (the PhreeqcRM default) every thread runs a dummy SOLUTION before each RunCells
+    // to lay out the selected-output columns.
+    OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->SetSelectedOutputOn(false);
 
     // FindComponents must be called on the production PhreeqcRM instance
     int ncomp = OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->FindComponents();

@@ -899,6 +899,13 @@ class OpenWQ_wqconfig::CH_model_::PHREEQC_{
     std::vector<char> is_diagnostic;                      // [component]
     int species_Hplus = -1;
 
+    // State of PhreeqcRM after the last RunCells: component and species concentrations (phreeqc_run reads them
+    // after RunCells and, unchanged, at the start of the next step) and whether the constant density and saturation
+    // have been set (they are 1 in every cell and PhreeqcRM never changes them)
+    std::vector<double> c_after_run, sc_after_run;
+    bool after_run_valid = false;
+    bool density_saturation_set = false;
+
     // PHREEQC
     std::unique_ptr<PhreeqcRM> phreeqcrm;
 };
