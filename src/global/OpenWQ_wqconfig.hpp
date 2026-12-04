@@ -413,6 +413,12 @@ class OpenWQ_wqconfig
         // relative tolerance leaves integration errors of ~0.1-1 % in batch tests (verification
         // case 3); 1e-6 reproduces the numerical reference to ~1e-5.
         double sundials_reltol = 1e-2;
+        // PhreeqcRM parallel settings (COMPUTATIONAL_SETTINGS, optional): threads of PhreeqcRM (-1: USE_NUM_THREADS),
+        // fraction of the load rebalanced between its threads after each RunCells (< 0: PhreeqcRM default, 0.5),
+        // rebalancing by the time of each cell (1) or of each thread (0) (-1: PhreeqcRM default, by cell)
+        int phreeqc_num_threads = -1;
+        double phreeqc_rebalance_fraction = -1.0;
+        int phreeqc_rebalance_by_cell = -1;
         double sundials_abstol = 1e-4;     // g (chemass) per cell
 
         // chemicals, compartments and cells/elements to export

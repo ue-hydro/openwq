@@ -133,6 +133,29 @@ void OpenWQ_readjson::SetConfigInfo_compute(
             exit(EXIT_FAILURE);
         }
     }
+    // Optional PhreeqcRM parallel settings: PHREEQC_NUM_THREADS (threads of PhreeqcRM, default USE_NUM_THREADS),
+    // PHREEQC_REBALANCE_FRACTION (0 to 1, default PhreeqcRM's 0.5) and PHREEQC_REBALANCE_BY_CELL (true/false, default
+    // PhreeqcRM's true). They change the speed only: the results do not depend on the threads or on the rebalancing.
+    try {
+        if (json_computeSettings.contains("PHREEQC_NUM_THREADS")) {
+            const int v = json_computeSettings["PHREEQC_NUM_THREADS"].get<int>();
+            if (v < 1) throw std::runtime_error("< 1");
+            OpenWQ_wqconfig.phreeqc_num_threads = v;
+        }
+        if (json_computeSettings.contains("PHREEQC_REBALANCE_FRACTION")) {
+            const double v = json_computeSettings["PHREEQC_REBALANCE_FRACTION"].get<double>();
+            if (!(v >= 0.0 && v <= 1.0)) throw std::runtime_error("not in [0, 1]");
+            OpenWQ_wqconfig.phreeqc_rebalance_fraction = v;
+        }
+        if (json_computeSettings.contains("PHREEQC_REBALANCE_BY_CELL"))
+            OpenWQ_wqconfig.phreeqc_rebalance_by_cell = json_computeSettings["PHREEQC_REBALANCE_BY_CELL"].get<bool>() ? 1 : 0;
+    } catch (...) {
+        msg_string = "<OpenWQ> ERROR: COMPUTATIONAL_SETTINGS > PHREEQC_NUM_THREADS must be an integer >= 1, "
+            "PHREEQC_REBALANCE_FRACTION a number in [0, 1] and PHREEQC_REBALANCE_BY_CELL true or false";
+        OpenWQ_output.ConsoleLog(OpenWQ_wqconfig, msg_string, true, true);
+        exit(EXIT_FAILURE);
+    }
+
     msg_string = "<OpenWQ> SUNDIALS (CVODE) tolerances: relative " + std::to_string(OpenWQ_wqconfig.sundials_reltol)
         + ", absolute " + std::to_string(OpenWQ_wqconfig.sundials_abstol) + " g";
     OpenWQ_output.ConsoleLog(OpenWQ_wqconfig, msg_string, false, true);

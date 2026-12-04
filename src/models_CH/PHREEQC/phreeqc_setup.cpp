@@ -62,12 +62,54 @@ void OpenWQ_CH_model::phreeqc_setup(
     // because calc_dens() crashed with several; density and saturation are now
     // set by OpenWQ before every RunCells (UseSolutionDensityVolume(false)), so
     // PHREEQC no longer computes them.
-    int nthreads = std::max(1, OpenWQ_wqconfig.get_num_threads_requested());
+    // COMPUTATIONAL_SETTINGS > PHREEQC_NUM_THREADS sets the threads of PhreeqcRM apart from those of OpenWQ's own
+    // loops (USE_NUM_THREADS, used when it is absent).
+    int nthreads = std::max(1, OpenWQ_wqconfig.phreeqc_num_threads > 0 ? OpenWQ_wqconfig.phreeqc_num_threads
+                                                                        : OpenWQ_wqconfig.get_num_threads_requested());
+    // PhreeqcRM refuses more threads than reaction cells (CreateMapping fails, and the run then crashed). The cells
+    // that react are those of the compartments with a reaction block in BIOGEOCHEMISTRY_CONFIGURATION (setIC_phreeqc
+    // leaves the others out); when none has one, every cell runs. Cap the threads at that number.
+    {
+        int n_react = 0;
+        const json& bgc_all = OpenWQ_json.Config["BIOGEOCHEMISTRY_CONFIGURATION"];
+        for (unsigned int icmp = 0; icmp < OpenWQ_hostModelconfig.get_num_HydroComp(); icmp++) {
+            const std::string cname = OpenWQ_hostModelconfig.get_HydroComp_name_at(icmp);
+            if (!bgc_all.is_object() || !bgc_all.contains(cname)) continue;
+            bool reactive = false;
+            for (const char* blk : {"EQUILIBRIUM_PHASES", "EXCHANGE", "SURFACE", "GAS_PHASE", "SOLID_SOLUTIONS", "KINETICS"})
+                if (bgc_all[cname].contains(blk) && bgc_all[cname][blk].is_number()
+                        && bgc_all[cname][blk].get<int>() >= 0) reactive = true;
+            if (reactive)
+                n_react += OpenWQ_hostModelconfig.get_HydroComp_num_cells_x_at(icmp)
+                         * OpenWQ_hostModelconfig.get_HydroComp_num_cells_y_at(icmp)
+                         * OpenWQ_hostModelconfig.get_HydroComp_num_cells_z_at(icmp);
+        }
+        const int n_run = (n_react > 0 && n_react < nxyz) ? n_react : nxyz;
+        if (nthreads > n_run) {
+            std::string m = "<OpenWQ> PHREEQC: " + std::to_string(nthreads) + " threads requested for "
+                + std::to_string(n_run) + " reaction cells: PhreeqcRM runs with " + std::to_string(n_run) + " threads";
+            OpenWQ_output.ConsoleLog(OpenWQ_wqconfig, m, true, true);
+            nthreads = std::max(1, n_run);
+        }
+    }
     std::string msg_string = "<OpenWQ> PHREEQC: Creating PhreeqcRM with nxyz=" + std::to_string(nxyz)
         + ", nthreads=" + std::to_string(nthreads);
     OpenWQ_output.ConsoleLog(OpenWQ_wqconfig, msg_string, true, true);
 
     OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm = std::unique_ptr<PhreeqcRM>(new PhreeqcRM(nxyz, nthreads));
+
+    // Load rebalancing between the threads of PhreeqcRM (COMPUTATIONAL_SETTINGS PHREEQC_REBALANCE_FRACTION and
+    // PHREEQC_REBALANCE_BY_CELL; PhreeqcRM's defaults otherwise). Speed only: a cell gives the same result on any thread.
+    if (OpenWQ_wqconfig.phreeqc_rebalance_fraction >= 0.0)
+        OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->SetRebalanceFraction(OpenWQ_wqconfig.phreeqc_rebalance_fraction);
+    if (OpenWQ_wqconfig.phreeqc_rebalance_by_cell >= 0)
+        OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->SetRebalanceByCell(OpenWQ_wqconfig.phreeqc_rebalance_by_cell == 1);
+    if (OpenWQ_wqconfig.phreeqc_rebalance_fraction >= 0.0 || OpenWQ_wqconfig.phreeqc_rebalance_by_cell >= 0) {
+        msg_string = "<OpenWQ> PHREEQC: load rebalancing fraction "
+            + std::to_string(OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->GetRebalanceFraction())
+            + ", by " + (OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->GetRebalanceByCell() ? "cell" : "thread");
+        OpenWQ_output.ConsoleLog(OpenWQ_wqconfig, msg_string, true, true);
+    }
 
 
     try {
@@ -138,6 +180,7 @@ void OpenWQ_CH_model::phreeqc_setup(
     // uses them to move the charge, H and O carried by the mobile components
     // (must be set before FindComponents).
     OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->SetSpeciesSaveOn(true);
+
 
     // FindComponents must be called on the production PhreeqcRM instance
     int ncomp = OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->FindComponents();

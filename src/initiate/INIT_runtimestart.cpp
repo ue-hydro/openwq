@@ -220,7 +220,12 @@ void OpenWQ_initiate::setIC_phreeqc(
             std::vector<int> grid2chem(nxyz, -1);
             int k = 0;
             for (int i = 0; i < nxyz; i++) if (cell_active[i]) grid2chem[i] = k++;
-            OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->CreateMapping(grid2chem);
+            if (OpenWQ_wqconfig.CH_model->PHREEQC->phreeqcrm->CreateMapping(grid2chem) != IRM_OK) {
+                msg_string = "<OpenWQ> ERROR: PHREEQC CreateMapping failed for " + std::to_string(n_active)
+                    + " reaction cells (more PhreeqcRM threads than reaction cells?)";
+                OpenWQ_output.ConsoleLog(OpenWQ_wqconfig, msg_string, true, true);
+                exit(EXIT_FAILURE);
+            }
             msg_string = "<OpenWQ> PHREEQC: " + std::to_string(n_active) + " of "
                 + std::to_string(nxyz) + " cells run PHREEQC (the others have no "
                 "reaction block in their compartment and keep their totals).";
