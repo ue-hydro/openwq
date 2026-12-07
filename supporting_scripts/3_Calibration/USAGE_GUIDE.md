@@ -840,6 +840,17 @@ distribution, not bit for bit.
   `#SBATCH --signal=B:USR1@1800`), at most N in all; a calibration that failed is
   never resubmitted. A finished run script writes `CALIBRATION_COMPLETE.txt` next to
   itself; a later `--resume` then stops at once.
+* **Continuing a run that is already on the cluster** (report, HPC steps: *3.6 -
+  Continue a run that is already on the cluster*): after changing a setting that a
+  continuation can take (more evaluations, a final polish added to a finished
+  sub-basin cascade, a longer wall time), save the run script and the `.sbatch`
+  again and use step 3.6 instead of 3.3-3.5. It copies ONLY those two files (the
+  evaluations, results and logs on the cluster stay as they are; the two files it
+  replaces are kept as `*.before_<date>`), re-points their paths as step 3.4 does,
+  moves `CALIBRATION_COMPLETE.txt` aside when the run had finished, and submits with
+  `OWQ_RUN_MODE=--resume`. Steps 3.3 and 3.5 are for a first submission: 3.3 copies
+  the whole local folder over the cluster's, and 3.5 starts a fresh run (`--clean`).
+  Use 3.6 only when no job of that calibration is running or queued.
 * **Pack jobs**: each line of *Run scripts of the other calibrations* may end with
   `WORKERS MAX` - its parallel runs while the whole pack runs, and the most it may
   use (memory) once others have finished. Every job gives the cores of the finished

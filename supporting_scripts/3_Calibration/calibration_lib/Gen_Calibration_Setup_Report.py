@@ -2342,6 +2342,34 @@ def generate_interactive_setup(
   </div>
 
   </details>
+  <details class="owq-hpc-step" style="margin:.1rem 0;border-top:1px solid var(--border);">
+  <summary id="hpcContinueSummary" style="cursor:pointer;font-weight:600;font-size:.82rem;padding:.45rem .2rem;color:var(--text);">
+    3.6 &mdash; Continue a run that is already on the cluster (optional)</summary>
+  <div style="margin:.15rem 0 .4rem;padding:.4rem .6rem;font-size:.74rem;
+       background:rgba(37,99,235,.10);border:1px solid rgba(37,99,235,.40);
+       border-left:3px solid #2563eb;border-radius:6px;color:var(--text);line-height:1.5;">
+    <strong style="color:#1d4ed8;">&#8505; For a run you already submitted.</strong>
+    Use this instead of 3.3&ndash;3.5 when the calibration is <strong>already on the cluster</strong>
+    and you changed a setting above that a continuation can take: more evaluations, a
+    <strong>final polish</strong> added to a finished sub-basin cascade, a longer wall time.
+    Save the run script and the job script again first. The block copies <strong>only those two
+    files</strong> (the evaluations, results and logs on the cluster stay as they are, and the
+    two files it replaces are kept), re-points their paths as step 3.4 does, and submits with
+    <code>--resume</code>. Steps 3.3 and 3.5 are for a <em>first</em> submission: 3.3 copies the
+    whole local folder over the cluster's and 3.5 starts a fresh run.
+  </div>
+  <div style="position:relative;margin:.2rem 0 .7rem;">
+    <button onclick="copyHpcRun(this,'hpcRunContinue')"
+      style="position:absolute;top:.4rem;right:.4rem;background:rgba(255,255,255,.12);
+      border:1px solid rgba(255,255,255,.25);color:#e2e8f0;padding:.18rem .6rem;
+      border-radius:5px;font-size:.66rem;cursor:pointer;font-family:inherit;">Copy</button>
+    <pre id="hpcRunContinue" style="background:var(--code-bg,#1e293b);color:#e2e8f0;
+      border:1px solid var(--code-border,#334155);
+      border-radius:8px;padding:.7rem .9rem;margin:0;max-height:300px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;
+      font-family:'JetBrains Mono',monospace;font-size:.73rem;line-height:1.55;">Loading&#8230;</pre>
+  </div>
+
+  </details>
 
   <div class="hint" style="margin-top:.3rem;">
     Together these copy your code + inputs + the <code>.sif</code> under one
@@ -7743,6 +7771,54 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     }
     return L.join('\n');
   }
+  // Step 3.6 (HPC): continue a run that is already on the cluster with the run
+  // script + job script saved from this report (more evaluations, a final polish
+  // added to a finished cascade, ...). Copies ONLY those two files, re-points
+  // them with the step-3.4 block, and submits with --resume.
+  function buildHpcContinue(s) {
+    var L = _hpcVars(s);
+    var _runLocal = (HPC && HPC.run_local) || '<your calibration _run.py>';
+    var _sbLocal  = (HPC && HPC.sbatch_local) || '<your calibration .sbatch>';
+    var _runHpc = '$HPC_BASE' + ((HPC && HPC.run_local) ? _owqRelToRoot(HPC.run_local) : '/<calibration>_run.py');
+    var _sbHpc  = '$HPC_BASE' + ((HPC && HPC.sbatch_local) ? _owqRelToRoot(HPC.sbatch_local)
+                                : ('/' + ((HPC && HPC.sbatch_name) || 'calibration.sbatch')));
+    L.push('');
+    L.push('# Continue a run that is ALREADY on the cluster with the run script and the job');
+    L.push('# script saved from this report (more evaluations, a final polish stage added to a');
+    L.push('# finished sub-basin cascade, a longer wall time ...).');
+    L.push('# Unlike step 3.3 it copies ONLY those two files: the folder on the cluster keeps');
+    L.push('# its evaluations, results and logs, and the two files it replaces are kept beside');
+    L.push('# them as *.before_<date>. Run it on your LAPTOP, and only when NO job of this');
+    L.push('# calibration is running or queued (two jobs must never share one folder).');
+    L.push('RUN_LOCAL="' + _runLocal + '"');
+    L.push('SBATCH_LOCAL="' + _sbLocal + '"');
+    L.push('RUN_HPC="' + _runHpc + '"');
+    L.push('SBATCH_HPC="' + _sbHpc + '"');
+    L.push('STAMP=$(date +%Y%m%d_%H%M)');
+    L.push('');
+    L.push('# 1) Keep the two files that are on the cluster, then copy the new ones.');
+    L.push('if ssh "$HPC_USER@$HPC_HOST" "cp -p $RUN_HPC $RUN_HPC.before_$STAMP && cp -p $SBATCH_HPC $SBATCH_HPC.before_$STAMP" \\');
+    L.push('   && scp "$RUN_LOCAL" "$HPC_USER@$HPC_HOST:$RUN_HPC" \\');
+    L.push('   && scp "$SBATCH_LOCAL" "$HPC_USER@$HPC_HOST:$SBATCH_HPC"; then');
+    L.push('  echo "Copied the run script and the job script (previous ones kept as *.before_$STAMP)."');
+    L.push('  OWQ_CONTINUE_OK=1');
+    L.push('else');
+    L.push('  echo "NOT copied - is this calibration on the cluster? (first submission: steps 3.3 - 3.5)"');
+    L.push('  OWQ_CONTINUE_OK=0');
+    L.push('fi');
+    L.push('');
+    L.push('# 2) Re-point the paths of the new run script (the step-3.4 block: it rewrites');
+    L.push('#    only the paths that are still local).');
+    buildHpcRemap(s).split('\n').slice(_hpcVars(s).length).forEach(function(x){ L.push(x); });
+    L.push('');
+    L.push('# 3) Submit with --resume. A run that had FINISHED left CALIBRATION_COMPLETE.txt');
+    L.push('#    next to its run script: it is moved aside so that the run continues (a new');
+    L.push('#    one is written when it finishes again).');
+    L.push('if [ "$OWQ_CONTINUE_OK" = 1 ]; then');
+    L.push('  ssh "$HPC_USER@$HPC_HOST" "cd $HPC_BASE && D=\\$(dirname $RUN_HPC) && { [ ! -f \\$D/CALIBRATION_COMPLETE.txt ] || mv \\$D/CALIBRATION_COMPLETE.txt \\$D/CALIBRATION_COMPLETE.before_$STAMP.txt; } && sbatch --export=ALL,HPC_BASE=$HPC_BASE,OWQ_RUN_MODE=--resume $SBATCH_HPC"');
+    L.push('fi');
+    return L.join('\n');
+  }
   // Step 4 (HPC): fetch the calibration results report (+ data/plots) HPC -> laptop.
   function buildHpcFetch(s) {
     var L = _hpcVars(s);
@@ -7941,6 +8017,7 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     var c = document.getElementById('hpcRunCopy');   if (c) c.textContent = buildHpcCopy(s);
     var r = document.getElementById('hpcRunRemap');  if (r) r.textContent = buildHpcRemap(s);
     var b = document.getElementById('hpcRunSubmit'); if (b) b.textContent = buildHpcSubmit(s);
+    var hct = document.getElementById('hpcRunContinue'); if (hct) hct.textContent = buildHpcContinue(s);
     var fch = document.getElementById('hpcRunFetch'); if (fch) fch.textContent = buildHpcFetch(s);
     var frs = document.getElementById('hpcRunFetchResults'); if (frs) frs.textContent = buildHpcFetchResults(s);
     var hop = document.getElementById('hpcRunOpen');       if (hop) hop.textContent = buildHpcOpenLocal(s);
