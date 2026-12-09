@@ -1033,7 +1033,8 @@ observation_compartments = ["RIVER_NETWORK_REACHES"]
 # "upstream_area" works in two steps, and LEAVES OUT every station it cannot
 # place with confidence:
 #   1. the station's own river: nearest line of `reference_rivers` (a river map
-#      with an upstream-area attribute in km2, e.g. HydroRIVERS, field UPLAND_SKM)
+#      with an upstream-area attribute, e.g. HydroRIVERS, field UPLAND_SKM in km2;
+#      `reference_area_units` "m2" for a map in m2; any CRS)
 #      within `max_distance_m`. Left out when no river is that close, or when a
 #      river of another size is about as close (within
 #      max(max_distance_m, ambiguity_factor × distance to the nearest line)) — at
@@ -1043,11 +1044,15 @@ observation_compartments = ["RIVER_NETWORK_REACHES"]
 #      stations kept, more of them wrong).
 #   2. the model reach: among the reaches of river_network_shapefile within
 #      `search_radius_km` of the station, the one whose upstream area
-#      (`model_area_field`, km2) is closest to the station's; left out when the
+#      (`model_area_field`; `model_area_units` "m2" for mizuRoute's upArea) is
+#      closest to the station's; left out when the
 #      two differ by more than `area_tolerance` (0.30 → ratio within 1/1.3–1.3),
 #      or when the river is smaller than `min_upstream_area_km2`.
 # river_network_shapefile must therefore hold every reach a station may be put
 # on, down to min_upstream_area_km2, and carry its upstream area.
+# It applies to stations matched to RIVER REACHES (mizuRoute, LISFLOOD, coupled
+# SUMMA + mizuRoute with river observations). Stations matched to basin
+# polygons (SUMMA alone, or land observations) keep the polygon they fall in.
 #
 # The decision for every station (placed / left out, with the reason, both
 # areas and the reach) is written to
@@ -1061,7 +1066,9 @@ observation_compartments = ["RIVER_NETWORK_REACHES"]
 #       "method": "upstream_area",
 #       "reference_rivers": "/path/to/HydroRIVERS_v10_eu.shp",
 #       "reference_area_field": "UPLAND_SKM",   # km2
-#       "model_area_field": "upArea_km2",       # column of river_network_shapefile, km2
+#       "reference_area_units": "km2",          # "km2" | "m2"
+#       "model_area_field": "upArea_km2",       # column of river_network_shapefile
+#       "model_area_units": "km2",              # "km2" | "m2" (mizuRoute upArea: "m2")
 #       "max_distance_m": 500,
 #       "ambiguity_factor": 3,
 #       "ambiguity_min_area_km2": 0,

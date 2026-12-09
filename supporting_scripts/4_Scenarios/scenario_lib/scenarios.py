@@ -1371,7 +1371,15 @@ def apply_factor_field(eval_dir: Path, field: Dict, mapper=None, diffuse_only=Tr
                 if not isinstance(row, list) or len(row) < 10:
                     continue
                 y, m, d, ix, vi = _row_fields(row)
-                if year_min is not None and (y is None or y < year_min):
+                if year_min is not None and y is None:
+                    # a row with year "all" recurs in every year: a change that
+                    # starts in a given year cannot be written into it
+                    raise ValueError(
+                        f"{p.name}: the load rows have year \"all\" (they recur every year), so a "
+                        f"change that starts in {year_min} cannot be applied to them. Build the scenario "
+                        "from a case with dated rows (ss_method_copernicus_loads_recur_every_year = False), "
+                        "or apply the change to every year.")
+                if year_min is not None and y < year_min:
                     continue
                 f = 1.0
                 # rows carry the unit id itself (generator rows); the internal
@@ -1447,7 +1455,7 @@ def apply_month_shift(eval_dir: Path, closed_months: List[int], mode: str,
             for k, row in items:
                 if isinstance(row, list) and len(row) >= 10:
                     y, m, d, ix, vi = _row_fields(row)
-                    if y is not None and m is not None:
+                    if m is not None:        # y None = rows that recur every year: one cycle
                         by_key.setdefault((y, ix), []).append((k, row, m, d))
             for (y, ix), lst in by_key.items():
                 u = ix if (ix in class_share or (units is not None and ix in units)) else ix2u.get(ix, ix)

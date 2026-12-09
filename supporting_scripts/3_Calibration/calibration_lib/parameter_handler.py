@@ -956,7 +956,12 @@ class ParameterHandler:
                     logger.warning(f"regionalize: river attribute table not loaded: {e}")
             r_mapper = ReachMapper(hostmodel=hostmodel, preferred_compartment="RIVER_NETWORK_REACHES")
             r_loaded = False
-            for cand in ([ms_path] if ms_path else []) + [eval_dir / "openwq_out" / "HDF5",
+            # a saved river mapping first (the cascade's wq_zones/cell_mapping_river.json);
+            # a land mapping JSON carries no compartment, so it never maps the river
+            _msr = self._relocate_ml_path(_resolve(spec.get("mapping_source_river")))
+            for cand in ([_msr] if _msr else []) + (
+                        [ms_path] if ms_path and not str(ms_path).lower().endswith(".json") else []) + [
+                        eval_dir / "openwq_out" / "HDF5",
                         self.calibration_work_dir / "ml_attributes" / "mapping.json"] + (
                         [Path(str(self.model_config["dir2save_input_files"])) / "openwq_out" / "HDF5"]
                         if isinstance(self.model_config, dict) and self.model_config.get("dir2save_input_files") else []):

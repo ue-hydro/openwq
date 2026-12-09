@@ -1010,7 +1010,7 @@ def calibration_observations_stale(model_config: Dict[str, Any], csv_path: str) 
     # settings (or the list of excluded stations) changed since it was prepared
     try:
         _pc = get_station_placement(model_config)
-        if _pc["method"] == "upstream_area":
+        if _pc["method"] == "upstream_area" and _placement_on_reaches(model_config):
             import json as _json
             _meta = os.path.join(station_placement_dir(model_config) or "", "station_placement.json")
             if not os.path.isfile(_meta):
@@ -1747,7 +1747,9 @@ _PLACEMENT_DEFAULTS = {
     "method": "nearest",              # "nearest" | "upstream_area"
     "reference_rivers": None,         # line map with an upstream-area attribute (km2)
     "reference_area_field": "UPLAND_SKM",
-    "model_area_field": None,         # upstream-area column (km2) of river_network_shapefile
+    "reference_area_units": "km2",    # "km2" | "m2" (units of reference_area_field)
+    "model_area_field": None,         # upstream-area column of river_network_shapefile
+    "model_area_units": "km2",        # "km2" | "m2" (mizuRoute's upArea is m2)
     "max_distance_m": 500.0,          # station -> reference river
     "ambiguity_factor": 3.0,          # another river within max(max_distance, factor x distance)
     "ambiguity_min_area_km2": 0.0,    # rivers smaller than this do not make a station ambiguous
@@ -1775,7 +1777,15 @@ def get_station_placement(model_config: Dict[str, Any]) -> Dict[str, Any]:
     if cfg["method"] not in ("nearest", "upstream_area"):
         raise ValueError("observation_station_placement: method must be 'nearest' or "
                          f"'upstream_area' (got {cfg['method']!r})")
+    for _k in ("reference_area_units", "model_area_units"):
+        cfg[_k] = str(cfg[_k] or "km2").strip().lower().replace("²", "2")
+        if cfg[_k] not in _AREA_TO_KM2:
+            raise ValueError(f"observation_station_placement: {_k} must be one of "
+                             f"{sorted(_AREA_TO_KM2)} (got {cfg[_k]!r})")
     return cfg
+
+
+_AREA_TO_KM2 = {"km2": 1.0, "m2": 1e-6, "ha": 0.01}
 
 
 def station_placement_dir(model_config: Dict[str, Any]) -> Optional[str]:
@@ -1787,10 +1797,28 @@ def station_placement_dir(model_config: Dict[str, Any]) -> Optional[str]:
 
 
 def _placement_signature(cfg: Dict[str, Any]) -> Dict[str, Any]:
-    sig = {k: cfg[k] for k in sorted(cfg) if k not in ("reference_rivers", "exclude_stations")}
+    sig = {k: cfg[k] for k in sorted(cfg) if k not in ("reference_rivers", "exclude_stations")
+           # unit keys at their default (km2) leave tables made before they existed valid
+           and not (k in ("reference_area_units", "model_area_units") and cfg[k] == "km2")}
     # the map is named by its file name: the same case is read on other machines
     sig["reference_rivers"] = os.path.basename(str(cfg.get("reference_rivers") or ""))
     return sig
+
+
+def _placement_on_reaches(model_config: Dict[str, Any], target: Optional[str] = None) -> bool:
+    """True when the stations of this model config are matched to river reaches
+    (where observation_station_placement applies); False when they go to basin
+    polygons (SUMMA alone, or coupled SUMMA + mizuRoute with land observations).
+    ``target`` is the caller's explicit choice ("river" / "basin"), else the
+    coupled run's own (coupled_obs_target)."""
+    host = str(get_spatial_mapping(model_config).get("hostmodel", "") or "").lower()
+    t = str(target or "").lower()
+    if not t:
+        try:
+            t = str(coupled_obs_target(model_config) or "").lower()
+        except Exception:
+            t = ""
+    return not ((t == "basin") or (host == "summa" and t != "river"))
 
 
 def match_observation_stations(model_config: Dict[str, Any],
@@ -1817,10 +1845,20 @@ def match_observation_stations(model_config: Dict[str, Any],
     spatial = get_spatial_mapping(model_config)
     cfg = get_station_placement(model_config)
     kw = dict(match_kwargs or {})
-    target = str(kw.get("target") or "").lower()
     host = spatial.get("hostmodel", "")
-    on_basins = (target == "basin") or (host == "summa" and target != "river")
+    on_basins = not _placement_on_reaches(model_config, kw.get("target"))
     if cfg["method"] == "nearest" or on_basins:
+        # a placement table left from an earlier "upstream_area" setting would
+        # still steer the output reports (Plot_h5_driver follows it): remove it
+        for _d in (station_placement_dir(model_config), output_dir):
+            for _f in ("station_placement.csv", "station_placement.json"):
+                _p = os.path.join(str(_d), _f) if _d else None
+                if _p and os.path.isfile(_p):
+                    try:
+                        os.remove(_p)
+                        _log(f"station placement: {_p} removed (stations matched by nearest feature now)")
+                    except OSError:
+                        pass
         if cfg["method"] != "nearest":
             _log("observation_station_placement 'upstream_area' applies to river "
                  "reaches; these stations are matched to basin polygons")
@@ -1870,7 +1908,7 @@ def match_observation_stations(model_config: Dict[str, Any],
             ambiguity_factor=float(cfg["ambiguity_factor"]),
             area_tolerance=float(cfg["area_tolerance"]),
             ambiguity_min_area_km2=float(cfg["ambiguity_min_area_km2"]),
-            log=_log)
+            log=_log, area_factor_to_km2=_AREA_TO_KM2[cfg["reference_area_units"]])
         for v in areas.values():
             v["source"] = os.path.basename(str(ref))
         _, rows = sm.match_stations_by_upstream_area(
@@ -1879,7 +1917,7 @@ def match_observation_stations(model_config: Dict[str, Any],
             area_tolerance=float(cfg["area_tolerance"]),
             search_radius_km=float(cfg["search_radius_km"]),
             min_upstream_area_km2=float(cfg["min_upstream_area_km2"]),
-            log=_log)
+            log=_log, reach_area_factor_to_km2=_AREA_TO_KM2[cfg["model_area_units"]])
         if pdir:
             os.makedirs(pdir, exist_ok=True)
             pd.DataFrame(rows, columns=sm.PLACEMENT_COLUMNS).to_csv(table, index=False)

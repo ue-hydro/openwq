@@ -167,6 +167,10 @@ def build_config_run_text(template_path: str, calibration_dir: str, run_script_p
         f'calibrated_from_run_script = {os.path.abspath(run_script_path)!r}',
         "force_regenerate = True   # a calibrated run folder is always rebuilt from scratch",
     ]
+    # a chained calibration (SUMMA -> mizuRoute, ...): which model this config is
+    _chain_i = _chain_index(run_script_path, template_path)
+    if _chain_i is not None:
+        block.append(f"calibrated_model_index = {_chain_i}   # position of this model in the calibration's model_chain")
     if gen_lines:
         block.append("# generation-time calibrated values (climate response of the loads)")
         block.extend(gen_lines)
@@ -189,6 +193,27 @@ def build_config_run_text(template_path: str, calibration_dir: str, run_script_p
     return new, config_run_path_for(template_path)
 
 
+def _chain_index(run_script_path: str, template_path: str) -> Optional[int]:
+    """Position of ``template_path`` in the run script's ``model_chain`` when
+    that chain has more than one model; None for a single-model calibration.
+    Raises when the template is not one of the chain's models."""
+    try:
+        chain = list(getattr(_load_run_script(run_script_path), "model_chain", None) or [])
+    except Exception:
+        return None
+    if len(chain) < 2:
+        return None
+    me = os.path.realpath(template_path)
+    for i, c in enumerate(chain):
+        if os.path.realpath(str(c)) == me:
+            return i
+    names = [os.path.basename(str(c)) for c in chain]
+    for i, c in enumerate(names):
+        if c == os.path.basename(template_path):
+            return i
+    raise ValueError(f"{template_path} is not one of the models of the calibration chain {names}")
+
+
 def _load_run_script(run_script: str):
     spec = importlib.util.spec_from_file_location("owq_calibration_run_for_apply", run_script)
     mod = importlib.util.module_from_spec(spec)
@@ -197,10 +222,14 @@ def _load_run_script(run_script: str):
 
 
 def apply_calibrated_best(dir2save: str, calibration_dir: str, run_script: str,
-                          model_config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                          model_config: Optional[Dict[str, Any]] = None,
+                          model_index: Optional[int] = None) -> Dict[str, Any]:
     """Apply the calibration's best parameter values (+ ML layers) to the
     inputs in ``dir2save`` (freshly generated, full period). Returns the
-    provenance dict also written to ``<dir2save>/calibrated_setup.json``."""
+    provenance dict also written to ``<dir2save>/calibrated_setup.json``.
+    For a chained calibration (``model_chain`` of the run script, e.g. SUMMA ->
+    mizuRoute) ``model_index`` says which model of the chain these inputs are
+    for; only that model's parameters are applied, with that model's config."""
     import numpy as np
     from .parameter_handler import ParameterHandler
     calibration_dir = os.path.abspath(calibration_dir)
@@ -209,8 +238,34 @@ def apply_calibrated_best(dir2save: str, calibration_dir: str, run_script: str,
         raise FileNotFoundError(f"calibration run script not found: {run_script}")
     cal = _load_run_script(run_script)
     params = list(getattr(cal, "calibration_parameters", []) or [])
-    cfg = dict(model_config or {})
-    cfg.setdefault("dir2save_input_files", dir2save)
+    # The calibration's own model config (every host setting, e.g. SUMMA's
+    # mizuroute_config_path) under what the caller passes (e.g. the folder of
+    # the inputs to calibrate): a caller that passes only a few keys must not
+    # hide the coupling or the host from the parameter mapping.
+    cfg = {}
+    try:
+        from . import config_integration as _ci
+        cfg = dict(_ci.load_model_config(getattr(cal, "model_config_path")) or {})
+    except Exception as _e:
+        logger.warning(f"calibrated config: model config of the run script not read ({_e})")
+    cfg.update({k: v for k, v in (model_config or {}).items() if v is not None})
+    cfg["dir2save_input_files"] = (model_config or {}).get("dir2save_input_files") or dir2save
+    # A chained calibration (e.g. SUMMA -> mizuRoute): one config per model
+    chain_cfgs = None
+    _chain = list(getattr(cal, "model_chain", None) or [])
+    if len(_chain) > 1:
+        try:
+            from . import config_integration as _ci
+            chain_cfgs = [dict(_ci.load_model_config(str(p)) or {}) for p in _chain]
+        except Exception as _e:
+            raise RuntimeError(f"calibrated config: model chain configs not read ({_e})")
+        if model_index is None or not (0 <= int(model_index) < len(_chain)):
+            raise ValueError(f"calibrated config: {run_script} calibrates a chain of {len(_chain)} models; "
+                             "say which one these inputs are for (calibrated_model_index in the "
+                             "calibrated model config, written by write_config_run)")
+        cfg = {**chain_cfgs[int(model_index)],
+               **{k: v for k, v in (model_config or {}).items() if v is not None}}
+        cfg["dir2save_input_files"] = (model_config or {}).get("dir2save_input_files") or dir2save
     # A sub-basin cascade: results/best_parameters.json holds the LAST stage's
     # own values only. The calibrated model is the whole cascade: the global
     # values plus every zone's values, applied as the stages apply them.
@@ -218,15 +273,8 @@ def apply_calibrated_best(dir2save: str, calibration_dir: str, run_script: str,
     _croot = cascade_root(calibration_dir)
     if _croot:
         from . import cascade as _cas
-        _host_cfg = cfg
-        if not _host_cfg.get("hostmodel"):
-            try:
-                from . import config_integration as _ci
-                _host_cfg = {**_ci.load_model_config(getattr(cal, "model_config_path")), **cfg}
-            except Exception as _e:
-                logger.warning(f"cascade: host model not read from the model config ({_e})")
         _final = _cas.final_parameter_set(_croot, params, getattr(cal, "cascade", None),
-                                          model_config=_host_cfg)
+                                          model_config=cfg, model_chain=chain_cfgs)
         if not _final:
             raise FileNotFoundError(f"no cascade values found under {_croot}/wq_zones "
                                     "(has the global stage finished?)")
@@ -248,6 +296,11 @@ def apply_calibrated_best(dir2save: str, calibration_dir: str, run_script: str,
         best = json.load(open(bp))
         values = np.array([float(best.get(p["name"], p.get("initial", 0.0))) for p in params], dtype=float)
         n_hit = sum(1 for p in params if p["name"] in best)
+    if chain_cfgs:
+        _mine = [j for j, p in enumerate(params) if int(p.get("model_index") or 0) == int(model_index)]
+        params = [params[j] for j in _mine]
+        values = values[_mine] if len(_mine) else np.array([], dtype=float)
+        n_hit = min(n_hit, len(params)) if cascade_info else sum(1 for p in params if p["name"] in best)
     handler = ParameterHandler(calibration_work_dir=calibration_dir, model_config=cfg,
                                running_on_docker=True, calibration_period=None,
                                ml_closures=getattr(cal, "ml_closures", None),
@@ -278,6 +331,7 @@ def apply_calibrated_best(dir2save: str, calibration_dir: str, run_script: str,
             "n_parameters": len(params), "n_from_best": n_hit,
             "parameters": {p["name"]: float(v) for p, v in zip(params, values)},
             "cascade": cascade_info,
+            "model_index": (int(model_index) if chain_cfgs else None),
             "ml_closures": bool(handler.ml_closures), "ml_runtime": bool(handler.ml_runtime),
             "mapping_json": (os.path.join(calibration_dir, "ml_attributes", "mapping.json")
                              if os.path.isfile(os.path.join(calibration_dir, "ml_attributes", "mapping.json")) else None)}

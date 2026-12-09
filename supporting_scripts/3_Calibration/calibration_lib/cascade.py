@@ -142,9 +142,34 @@ def _zone_spec(param: Dict[str, Any], classes: Dict[str, List[float]], default: 
     return spec
 
 
+# The cell mapping (cell / HRU / reach id -> openWQ index) of the per-cell zone
+# maps, saved next to the zone tables when the cascade pins it, so a copy of the
+# results (results/ + wq_zones/, e.g. pulled from a cluster) rebuilds the same maps.
+MAPPING_FILE = "cell_mapping.json"
+MAPPING_FILE_RIVER = "cell_mapping_river.json"
+
+
+def _save_zone_mapping(zdir: Path, h5_dir: str, host: str, coupled: bool) -> None:
+    try:
+        from .reach_mapping import ReachMapper
+    except ImportError:                # pragma: no cover
+        from reach_mapping import ReachMapper
+    try:
+        m = ReachMapper(hostmodel=host or "mizuroute")
+        if m.load_mapping(h5_dir) and len(m):
+            m.save_mapping(Path(zdir) / MAPPING_FILE)
+        if coupled:
+            r = ReachMapper(hostmodel=host or "summa", preferred_compartment="RIVER_NETWORK_REACHES")
+            if r.load_mapping(h5_dir) and len(r):
+                r.save_mapping(Path(zdir) / MAPPING_FILE_RIVER)
+    except Exception as e:
+        logger.warning("Cascade: cell mapping not saved to %s (%s)", zdir, e)
+
+
 def _zone_subparams_of(p: Dict[str, Any], classes: Dict[str, List[float]], default: float,
                        table_path: str, river_table_path: Optional[str], row_zoned: bool,
-                       mapping_source: Optional[str] = None) -> List[Dict[str, Any]]:
+                       mapping_source: Optional[str] = None,
+                       mapping_source_river: Optional[str] = None) -> List[Dict[str, Any]]:
     """One sub-parameter per zone in ``classes`` ({zone: [lo, hi]}), each
     tagged with its parent (``regionalize_of`` or ``zone_of``) and its zone
     (``subparam_key``). Rates and the load scale become per-cell maps on the
@@ -170,6 +195,8 @@ def _zone_subparams_of(p: Dict[str, Any], classes: Dict[str, List[float]], defau
     spec = _zone_spec(p, classes, default, table_path, river_table_path)
     if mapping_source:
         spec["mapping_source"] = mapping_source
+    if mapping_source_river:
+        spec["mapping_source_river"] = mapping_source_river
     subs = _ep.apply_regionalize_to_params([dict(p)], {p["name"]: spec})
     return [s for s in subs if s.get("regionalize_group")]
 
@@ -233,8 +260,21 @@ def final_parameter_set(work_dir, params: List[Dict[str, Any]], cfg: Optional[Di
                 done.append((float(open(f).readline().split()[1]), str(h5)))
             except Exception:
                 continue
+    pinned_river = None
     if done:
         pinned = sorted(done)[0][1]
+        if not (zdir / MAPPING_FILE).is_file():
+            _save_zone_mapping(zdir, pinned, host, coupled)
+    elif (zdir / MAPPING_FILE).is_file():
+        pinned = str(zdir / MAPPING_FILE)
+        if (zdir / MAPPING_FILE_RIVER).is_file():
+            pinned_river = str(zdir / MAPPING_FILE_RIVER)
+    need = [p["name"] for p in params if p["name"] in zone_values and not _row_zoned(p, scale_rows)]
+    if need and not pinned:
+        raise FileNotFoundError(
+            f"zone parameters {need} are per-cell maps and need the cell mapping of the cascade: "
+            f"neither {zdir / MAPPING_FILE} nor a finished global-stage evaluation with openwq_out/HDF5 "
+            f"is under {work_dir} (copy wq_zones/ of the finished cascade, which holds it)")
 
     out: List[Dict[str, Any]] = []
     for p in params:
@@ -246,7 +286,7 @@ def final_parameter_set(work_dir, params: List[Dict[str, Any]], cfg: Optional[Di
         classes = {str(z): [v, v] for z, v in vals.items()}
         for s in _zone_subparams_of(p, classes, gval, _table(p),
                                     reaches if coupled else None,
-                                    _row_zoned(p, scale_rows), pinned):
+                                    _row_zoned(p, scale_rows), pinned, pinned_river):
             s["value"] = float(vals[int(s["subparam_key"])])
             out.append(s)
     for p in params:
@@ -490,6 +530,8 @@ def _run_cascade(**call) -> Dict[str, Any]:
         if done:
             pinned_mapping = sorted(done)[0][1]
             logger.info("Cascade: zone maps use the cell mapping of %s", pinned_mapping)
+            _save_zone_mapping(work_dir / wq_zones.ZONES_DIRNAME, pinned_mapping,
+                               str((network_cfg or {}).get("hostmodel") or ""), bool(_coupled))
 
     def _zone_subparams(p, classes: Dict[str, List[float]], default: float) -> List[Dict[str, Any]]:
         return _zone_subparams_of(p, classes, default, _table_for(p), _river_table_for(p),

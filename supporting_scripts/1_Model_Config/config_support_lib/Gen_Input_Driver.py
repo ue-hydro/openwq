@@ -1252,6 +1252,11 @@ def Gen_Input_Driver(
     # ss_method_copernicus_loads_recur_every_year): the rows of the last year of
     # ss_method_copernicus_period are written with year "all".
     _loads_recur = bool(kwargs.get("ss_method_copernicus_loads_recur_every_year", False))
+    if _loads_recur and str(ss_method) != "based_on_lulc":
+        raise ValueError(
+            "ss_method_copernicus_loads_recur_every_year = True applies to land-cover loads "
+            f"(ss_method = 'based_on_lulc'); this config uses ss_method = {ss_method!r}. "
+            "Set it to False, or write the load file yourself with year \"all\" in its rows.")
 
     # ── LULC source selection (single source) ───────────────────────────
     # Accept the singular `lulc_source` (string); a legacy plural `lulc_sources`
@@ -1582,10 +1587,14 @@ def Gen_Input_Driver(
             _prov = _cc_lib.apply_calibrated_best(
                 dir2save_input_files, str(_cal_dir),
                 str(kwargs.get("calibrated_from_run_script") or ""),
-                model_config={k: v for k, v in locals().items()
-                              if isinstance(k, str) and not k.startswith('_')
-                              and k in ("hostmodel", "chemical_species", "dir2save_input_files",
-                                        "executable_path", "file_manager_path")})
+                model_index=kwargs.get("calibrated_model_index"),
+                # every setting of this model config (host coupling such as
+                # mizuroute_config_path included), with the resolved values below
+                model_config={**{k: v for k, v in kwargs.items() if isinstance(k, str) and not k.startswith('_')},
+                              **{k: v for k, v in locals().items()
+                                 if isinstance(k, str) and not k.startswith('_')
+                                 and k in ("hostmodel", "chemical_species", "dir2save_input_files",
+                                           "executable_path", "file_manager_path")}})
             print(f"  ✓ Calibrated setup applied: {_prov.get('n_from_best', 0)} parameter(s)"
                   + (f", best eval {_prov['best_eval']}" if _prov.get('best_eval') else "")
                   + f" -> {os.path.join(dir2save_input_files, _cc_lib.CALIBRATED_SETUP_FILE)}")

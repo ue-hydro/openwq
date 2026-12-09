@@ -630,6 +630,7 @@ def station_areas_from_reference_rivers(
         area_tolerance: float = 0.30,
         ambiguity_min_area_km2: float = 0.0,
         log: Optional[callable] = None,
+        area_factor_to_km2: float = 1.0,
 ) -> Dict[str, dict]:
     """Upstream area of the river each station is on, read from a reference
     river map (a line layer with an upstream-area attribute in km2, e.g.
@@ -659,7 +660,10 @@ def station_areas_from_reference_rivers(
     lons = [v[1] for v in station_locations.values()]
     pad = 0.2
     bbox = (min(lons) - pad, min(lats) - pad, max(lons) + pad, max(lats) + pad)
-    ref = gpd.read_file(str(reference_rivers), bbox=bbox)
+    # the box is in degrees: as a GeoSeries with its CRS, geopandas transforms it
+    # to the map's own CRS (a projected reference map works too)
+    from shapely.geometry import box as _box
+    ref = gpd.read_file(str(reference_rivers), bbox=gpd.GeoSeries([_box(*bbox)], crs=4326))
     if area_field not in ref.columns:
         raise KeyError(f"reference river map has no column {area_field!r} "
                        f"(columns: {list(ref.columns)})")
@@ -669,7 +673,7 @@ def station_areas_from_reference_rivers(
     _log(f"  [placement] reference river map: {len(ref)} reaches in the station area")
     sidx = ref.sindex
     geoms = ref.geometry.values
-    areas = [float(a) for a in ref[area_field].values]
+    areas = [float(a) * float(area_factor_to_km2) for a in ref[area_field].values]   # km2
     tol = math.log(1.0 + float(area_tolerance))
     for sid, (slat, slon) in station_locations.items():
         d0_km = float(max_distance_m) / 1000.0
@@ -721,6 +725,7 @@ def match_stations_by_upstream_area(
         search_radius_km: float = 5.0,
         min_upstream_area_km2: float = 0.0,
         log: Optional[callable] = None,
+        reach_area_factor_to_km2: float = 1.0,
 ) -> Tuple[Dict[str, str], List[dict]]:
     """Place each station on the model reach that drains the same area as the
     river the station is on.
@@ -745,7 +750,7 @@ def match_stations_by_upstream_area(
         props = f.get('properties') or {}
         fid = str(props.get(mapping_key, ''))
         try:
-            a = float(props.get(reach_area_key))
+            a = float(props.get(reach_area_key)) * float(reach_area_factor_to_km2)   # km2
         except (TypeError, ValueError):
             a = float('nan')
         geom = f.get('geometry') or {}
