@@ -1237,3 +1237,8 @@ print("=" * 60)
 if generate_report and open_report and _report_path and os.path.isfile(_report_path):
     print(f"  Opening report: {_report_path}")
     webbrowser.open(f"file://{os.path.abspath(_report_path)}")
+
+# 5) A run that hit an error ends with exit code 1, so a script or a batch of
+#    cases that calls this file sees the failure (the report is still written)
+if _has_errors:
+    sys.exit(1)

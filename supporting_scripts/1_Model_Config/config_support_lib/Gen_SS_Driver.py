@@ -468,7 +468,9 @@ class OptimizedLULCAnalyzer:
             year = self._extract_year(netcdf_path)
             if use_temp:
                 import tempfile
-                temp_dir = Path(tempfile.gettempdir()) / 'lulc_temp'
+                # one folder per process: two inputs generated at the same time
+                # (e.g. several basins) must never write or read each other's raster
+                temp_dir = Path(tempfile.gettempdir()) / f'lulc_temp_{os.getpid()}'
                 temp_dir.mkdir(exist_ok=True)
                 output_tiff = temp_dir / f'lulc_{year}_temp.tif'
             else:
@@ -2569,8 +2571,12 @@ def build_climate_data_from_timeseries(
 
     if cache_path:
         try:
-            with open(cache_path, "w") as f:
+            # written whole under a private name, then moved into place: another
+            # run reading the shared cache never sees a half-written file
+            _tmp = f"{cache_path}.{os.getpid()}.tmp"
+            with open(_tmp, "w") as f:
                 json.dump(out, f)
+            os.replace(_tmp, cache_path)
         except Exception:
             pass
     return out
@@ -2656,8 +2662,12 @@ def build_daily_climate_from_timeseries(
 
     if cache_path:
         try:
-            with open(cache_path, "w") as f:
+            # written whole under a private name, then moved into place: another
+            # run reading the shared cache never sees a half-written file
+            _tmp = f"{cache_path}.{os.getpid()}.tmp"
+            with open(_tmp, "w") as f:
                 json.dump(out, f)
+            os.replace(_tmp, cache_path)
         except Exception:
             pass
     return out
@@ -2780,8 +2790,12 @@ def build_subannual_climate_from_timeseries(
 
     if cache_path:
         try:
-            with open(cache_path, "w") as f:
+            # written whole under a private name, then moved into place: another
+            # run reading the shared cache never sees a half-written file
+            _tmp = f"{cache_path}.{os.getpid()}.tmp"
+            with open(_tmp, "w") as f:
                 json.dump(out, f)
+            os.replace(_tmp, cache_path)
         except Exception:
             pass
     return out
