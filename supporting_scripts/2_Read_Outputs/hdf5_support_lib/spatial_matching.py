@@ -582,6 +582,243 @@ def match_stations(
 
 
 # ---------------------------------------------------------------------------
+# Station placement by upstream (drainage) area
+#
+# "Nearest reach" puts a station that sits on a small tributary onto the main
+# river next to it whenever the model network is coarser than the real one (a
+# gridded host, or a network that only draws its larger rivers), and several
+# stations of different rivers then share one reach. These helpers place a
+# station on the model reach that drains the SAME area as the river the station
+# is really on, and leave out the stations for which that cannot be told.
+# ---------------------------------------------------------------------------
+
+PLACEMENT_COLUMNS = ['station_id', 'lat', 'lon', 'status', 'reason',
+                     'station_area_km2', 'area_source', 'reference_distance_m',
+                     'reach_id', 'reach_area_km2', 'reach_distance_km',
+                     'area_ratio', 'nearest_reach_id', 'nearest_reach_area_km2']
+
+
+def _line_parts(geom: dict) -> List[List[List[float]]]:
+    """Polylines of a (Multi)LineString GeoJSON geometry."""
+    gtype = (geom or {}).get('type', '')
+    coords = (geom or {}).get('coordinates', []) or []
+    if gtype == 'LineString':
+        return [coords] if len(coords) >= 2 else []
+    if gtype == 'MultiLineString':
+        return [c for c in coords if len(c) >= 2]
+    return []
+
+
+def point_to_line_distance_km(lon: float, lat: float, geom: dict) -> float:
+    """Shortest distance (km) from a point to a (Multi)LineString geometry;
+    for other geometries, the distance to the nearest vertex."""
+    parts = _line_parts(geom)
+    if parts:
+        return min(point_to_ring_distance_km(lon, lat, p) for p in parts)
+    best = float('inf')
+    for c in extract_coords(geom or {}):
+        best = min(best, haversine(lat, lon, c[1], c[0]))
+    return best
+
+
+def station_areas_from_reference_rivers(
+        station_locations: Dict[str, Tuple[float, float]],
+        reference_rivers: str,
+        area_field: str = 'UPLAND_SKM',
+        max_distance_m: float = 500.0,
+        ambiguity_factor: float = 3.0,
+        area_tolerance: float = 0.30,
+        ambiguity_min_area_km2: float = 0.0,
+        log: Optional[callable] = None,
+) -> Dict[str, dict]:
+    """Upstream area of the river each station is on, read from a reference
+    river map (a line layer with an upstream-area attribute in km2, e.g.
+    HydroRIVERS ``UPLAND_SKM``).
+
+    For each station: the nearest reference reach within ``max_distance_m``
+    gives the area. The station is ``ambiguous`` when a river of another size
+    (area differing by more than ``area_tolerance``) lies within
+    ``max(max_distance_m, ambiguity_factor x distance to the nearest reach)``:
+    at a confluence or a tributary mouth the nearest drawn line is often not
+    the sampled river. Every mapped river counts for this, whatever its size
+    (a small tributary sampled at its mouth sits next to the main river);
+    ``ambiguity_min_area_km2`` > 0 ignores the rivers smaller than that.
+
+    Returns ``{station_id: {'status': 'ok' | 'no_river' | 'ambiguous',
+    'area_km2', 'distance_m', 'reason'}}``. Needs geopandas.
+    """
+    _log = log or (lambda *a, **kw: None)
+    out: Dict[str, dict] = {}
+    if not station_locations:
+        return out
+    if not reference_rivers or not os.path.isfile(str(reference_rivers)):
+        raise FileNotFoundError(
+            f"reference river map not found: {reference_rivers!r}")
+    import geopandas as gpd
+    lats = [v[0] for v in station_locations.values()]
+    lons = [v[1] for v in station_locations.values()]
+    pad = 0.2
+    bbox = (min(lons) - pad, min(lats) - pad, max(lons) + pad, max(lats) + pad)
+    ref = gpd.read_file(str(reference_rivers), bbox=bbox)
+    if area_field not in ref.columns:
+        raise KeyError(f"reference river map has no column {area_field!r} "
+                       f"(columns: {list(ref.columns)})")
+    if ref.crs is not None and str(ref.crs).upper() not in ('EPSG:4326', 'OGC:CRS84'):
+        ref = ref.to_crs(4326)
+    ref = ref[[area_field, 'geometry']].reset_index(drop=True)
+    _log(f"  [placement] reference river map: {len(ref)} reaches in the station area")
+    sidx = ref.sindex
+    geoms = ref.geometry.values
+    areas = [float(a) for a in ref[area_field].values]
+    tol = math.log(1.0 + float(area_tolerance))
+    for sid, (slat, slon) in station_locations.items():
+        d0_km = float(max_distance_m) / 1000.0
+        # widest window that can matter: ambiguity_factor x max distance
+        win_km = max(d0_km, float(ambiguity_factor) * d0_km)
+        dlat = win_km / 111.32
+        dlon = win_km / (111.32 * max(0.05, math.cos(math.radians(slat))))
+        hits = list(sidx.intersection((slon - dlon, slat - dlat, slon + dlon, slat + dlat)))
+        near = []
+        for i in hits:
+            g = geoms[i]
+            if g is None or g.is_empty:
+                continue
+            d = point_to_line_distance_km(slon, slat, g.__geo_interface__) * 1000.0
+            near.append((d, areas[i]))
+        near.sort()
+        if not near or near[0][0] > float(max_distance_m):
+            out[sid] = {'status': 'no_river', 'area_km2': None,
+                        'distance_m': (near[0][0] if near else None),
+                        'reason': f"no reference river within {float(max_distance_m):g} m"}
+            continue
+        d_near, a_near = near[0]
+        window = max(float(max_distance_m), float(ambiguity_factor) * d_near)
+        other = None
+        for d, a in near[1:]:
+            if d > window:
+                break
+            if a < float(ambiguity_min_area_km2):
+                continue
+            if abs(math.log(max(a, 1e-6) / max(a_near, 1e-6))) > tol:
+                other = (d, a)
+                break
+        if other is not None:
+            out[sid] = {'status': 'ambiguous', 'area_km2': a_near, 'distance_m': d_near,
+                        'reason': (f"rivers of {a_near:,.0f} km2 ({d_near:.0f} m) and "
+                                   f"{other[1]:,.0f} km2 ({other[0]:.0f} m) are both close")}
+        else:
+            out[sid] = {'status': 'ok', 'area_km2': a_near, 'distance_m': d_near, 'reason': ''}
+    return out
+
+
+def match_stations_by_upstream_area(
+        station_locations: Dict[str, Tuple[float, float]],
+        river_geojson: dict,
+        mapping_key: str,
+        reach_area_key: str,
+        station_areas: Dict[str, dict],
+        area_tolerance: float = 0.30,
+        search_radius_km: float = 5.0,
+        min_upstream_area_km2: float = 0.0,
+        log: Optional[callable] = None,
+) -> Tuple[Dict[str, str], List[dict]]:
+    """Place each station on the model reach that drains the same area as the
+    river the station is on.
+
+    ``station_areas`` is ``{station_id: {'status', 'area_km2', 'distance_m',
+    'reason', 'source'}}`` (see :func:`station_areas_from_reference_rivers`; a
+    drainage area reported by the data source can be passed the same way with
+    ``status='ok'``). Among the model reaches within ``search_radius_km`` of
+    the station, the one whose upstream area (property ``reach_area_key``, km2)
+    is closest to the station's is taken, when the two agree within
+    ``area_tolerance`` (0.30 = the ratio is between 1/1.3 and 1.3).
+
+    A station is left out when its river is unknown or ambiguous, smaller than
+    ``min_upstream_area_km2``, or when no model reach nearby has that size.
+
+    Returns ``(station_to_reach, rows)``; ``rows`` holds one record per station
+    (columns :data:`PLACEMENT_COLUMNS`) with the decision and its reason.
+    """
+    _log = log or (lambda *a, **kw: None)
+    feats = []
+    for f in (river_geojson or {}).get('features', []) or []:
+        props = f.get('properties') or {}
+        fid = str(props.get(mapping_key, ''))
+        try:
+            a = float(props.get(reach_area_key))
+        except (TypeError, ValueError):
+            a = float('nan')
+        geom = f.get('geometry') or {}
+        cs = extract_coords(geom)
+        if not fid or not cs:
+            continue
+        xs = [c[0] for c in cs]
+        ys = [c[1] for c in cs]
+        feats.append((fid, a, geom, min(xs), min(ys), max(xs), max(ys)))
+    if feats and all(a != a for _, a, *_ in feats):
+        raise KeyError(f"the river network has no usable upstream-area column "
+                       f"{reach_area_key!r}")
+    tol = math.log(1.0 + float(area_tolerance))
+    matches: Dict[str, str] = {}
+    rows: List[dict] = []
+    for sid, (slat, slon) in station_locations.items():
+        info = station_areas.get(sid) or {'status': 'no_river', 'area_km2': None,
+                                          'distance_m': None, 'reason': 'no upstream area'}
+        row = {k: '' for k in PLACEMENT_COLUMNS}
+        row.update({'station_id': sid, 'lat': slat, 'lon': slon,
+                    'station_area_km2': info.get('area_km2'),
+                    'area_source': info.get('source', ''),
+                    'reference_distance_m': info.get('distance_m')})
+        dlat = float(search_radius_km) / 111.32
+        dlon = float(search_radius_km) / (111.32 * max(0.05, math.cos(math.radians(slat))))
+        cand = []
+        for fid, a, geom, x0, y0, x1, y1 in feats:
+            if x1 < slon - dlon or x0 > slon + dlon or y1 < slat - dlat or y0 > slat + dlat:
+                continue
+            d = point_to_line_distance_km(slon, slat, geom)
+            if d <= float(search_radius_km):
+                cand.append((d, fid, a))
+        cand.sort()
+        if cand:
+            row['nearest_reach_id'] = cand[0][1]
+            row['nearest_reach_area_km2'] = cand[0][2]
+        A = info.get('area_km2')
+        if info.get('status') != 'ok' or A is None:
+            row['status'] = 'left out'
+            row['reason'] = info.get('reason') or 'upstream area of the station unknown'
+        elif float(A) < float(min_upstream_area_km2):
+            row['status'] = 'left out'
+            row['reason'] = (f"river of {float(A):,.0f} km2 is below the minimum "
+                             f"of {float(min_upstream_area_km2):g} km2")
+        else:
+            best = None
+            for d, fid, a in cand:
+                if not (a == a) or a <= 0:
+                    continue
+                e = abs(math.log(a / max(float(A), 1e-6)))
+                if best is None or (e, d) < (best[0], best[1]):
+                    best = (e, d, fid, a)
+            if best is None or best[0] > tol:
+                row['status'] = 'left out'
+                row['reason'] = (
+                    f"no model reach within {float(search_radius_km):g} km drains "
+                    f"{float(A):,.0f} km2 within {100 * float(area_tolerance):.0f} %"
+                    + (f" (closest in size: {best[3]:,.0f} km2)" if best else ""))
+            else:
+                row['status'] = 'placed'
+                row['reach_id'] = best[2]
+                row['reach_area_km2'] = best[3]
+                row['reach_distance_km'] = round(best[1], 3)
+                row['area_ratio'] = round(best[3] / float(A), 3)
+                matches[sid] = best[2]
+        rows.append(row)
+    n_out = len(rows) - len(matches)
+    _log(f"  [placement] {len(matches)} of {len(rows)} stations placed by upstream "
+         f"area; {n_out} left out")
+    return matches, rows
+
+
+# ---------------------------------------------------------------------------
 # SUMMA with internally coupled mizuRoute: one output folder holds land
 # compartments (ids ``<hruId>[_d<domain>]_z<layer>``) and river outputs
 # (ids ``<segId>``).  These helpers tell the two apart.
@@ -720,6 +957,8 @@ __all__ = [
     'river_endpoint_degrees', 'find_basin_outlet',
     'match_stations_to_features', 'match_stations_to_basins',
     'match_stations',
+    'PLACEMENT_COLUMNS', 'point_to_line_distance_km',
+    'station_areas_from_reference_rivers', 'match_stations_by_upstream_area',
     'RIVER_OUTPUT_NAMES', 'is_river_output', 'split_river_outputs', 'parse_cell_id',
     'read_mizuroute_toml', 'read_mizuroute_topology',
 ]

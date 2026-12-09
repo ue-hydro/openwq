@@ -2622,9 +2622,10 @@ def Plot_h5_driver(what2map=None,
     ``host_label`` is the host model name shown in the report header (the
     template's name, e.g. "summa-mizuroute"); defaults to ``hostmodel``.
 
-    ``river_compartments`` (SUMMA with internally coupled mizuRoute) names the
-    outputs that live on river reaches (``RIVER_NETWORK_REACHES``,
-    ``Qlocal_out``): their traces are joined to the river-network shapefile by
+    ``river_compartments`` (SUMMA with internally coupled mizuRoute; LISFLOOD's
+    ``CHANNEL``) names the outputs that live on river reaches
+    (``RIVER_NETWORK_REACHES``, ``Qlocal_out``): their traces are joined to the
+    river-network shapefile by
     ``mapping_key`` and their stations matched to the nearest reach, while the
     other compartments keep the basin polygons; both map layers are clickable.
 
@@ -3448,6 +3449,38 @@ def Plot_h5_driver(what2map=None,
                 _obs_map_key = mapping_key
             _stf_by_geom = {}
             _pp_by_geom = {}
+
+            def _follow_saved_placement(_stf):
+                """Station placement by upstream area (model config:
+                observation_station_placement). The calibration's observation
+                preparation saves its decisions next to the clipped
+                observations (openwq_in/station_placement/station_placement.csv);
+                when that table exists, the stations of the RIVER layer follow
+                it, so the report compares each station with the reach the
+                calibration scores it on (stations it left out are not shown).
+                Without the table the nearest-reach match is kept."""
+                _pcsv = (os.path.join(
+                    os.path.dirname(os.path.normpath(str(observation_dir))),
+                    'station_placement', 'station_placement.csv')
+                    if observation_dir else None)
+                if not (_pcsv and os.path.isfile(_pcsv)):
+                    return _stf
+                try:
+                    import csv as _csv
+                    with open(_pcsv, newline='', encoding='utf-8') as _pf:
+                        _placed = {str(r['station_id']): str(r['reach_id'])
+                                   for r in _csv.DictReader(_pf)
+                                   if r.get('status') == 'placed' and r.get('reach_id')}
+                    _new = {sid: _placed[str(sid)] for sid in station_locations
+                            if str(sid) in _placed}
+                    print(f"  Station placement by upstream area: {len(_new)} of "
+                          f"{len(station_locations)} stations on river reaches ({_pcsv})")
+                    return _new
+                except Exception as _pe:
+                    print(f"  ⚠ station placement table not usable ({_pe}); "
+                          f"nearest reach used")
+                    return _stf
+
             if _map_geom_type == 'polygon':
                 # SUMMA: match each station to its containing basin via
                 # point-in-polygon (with a nearest-basin fallback for
@@ -3466,6 +3499,7 @@ def Plot_h5_driver(what2map=None,
                 # station is "primary" for the purposes of the JS filter.
                 station_to_feature = _match_stations_to_features(
                     station_locations, _obs_geojson, _obs_map_key)
+                station_to_feature = _follow_saved_placement(station_to_feature)
                 _pouring_point_stations = set(station_to_feature.keys())
                 _stf_by_geom['line'] = station_to_feature
                 _pp_by_geom['line'] = _pouring_point_stations
@@ -3477,6 +3511,8 @@ def Plot_h5_driver(what2map=None,
                         station_locations, 'summa', river_geojson=_river_geojson,
                         river_mapping_key=mapping_key, log=print,
                         max_distance_km=5.0, target='river')
+                    _stf_river = _follow_saved_placement(_stf_river)
+                    _pp_river = set(_stf_river.keys())
                     _stf_by_geom['line'] = _stf_river
                     _pp_by_geom['line'] = _pp_river
                 if 'polygon' not in _stf_by_geom:

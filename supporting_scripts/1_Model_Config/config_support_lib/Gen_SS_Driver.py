@@ -3289,7 +3289,11 @@ def create_openwq_ss_json_from_loads(
         # Layer of the compartment that receives the load: "all" (every layer;
         # OpenWQ adds the row value to EACH cell it names, so every layer gets
         # the full load) or a layer number, e.g. 1 = top soil layer.
-        ss_method_copernicus_layer_for_load: Union[str, int] = "all"
+        ss_method_copernicus_layer_for_load: Union[str, int] = "all",
+        # True -> only the LAST year of the period is written, with year "all"
+        # in the first field of every row, so OpenWQ applies the rows in every
+        # simulation year (ss_method_copernicus_loads_recur_every_year).
+        loads_recur_every_year: bool = False
 ) -> None:
     """
     Generate OpenWQ source/sink JSON configuration from nutrient loads.
@@ -3391,6 +3395,16 @@ def create_openwq_ss_json_from_loads(
             print(f"      {sy} → {proxy_years[sy]}")
     print(f"  Simulation years to write: {sim_years[0]}–{sim_years[-1]}")
 
+    # Loads that recur every year: only the LAST year of the period is written,
+    # with year "all" in the first field of every row. OpenWQ applies a row with
+    # a numeric year in that year only (and drops it when the run starts later);
+    # a row with year "all" is applied in every simulation year. The values are
+    # those of the written year (daily rates use its month lengths).
+    if loads_recur_every_year:
+        sim_years = [sim_years[-1]]
+        print(f"  Loads recur every year: the rows of {sim_years[0]} are written "
+              f"with year \"all\"")
+
     # No METADATA key in JSON body — C++ parser counts all top-level keys
     # via .size(), so METADATA would be treated as a numbered entry.
     # Metadata goes into // comment lines instead (C++ skips with skip_comments=true).
@@ -3408,6 +3422,12 @@ def create_openwq_ss_json_from_loads(
         proxy_str = ', '.join(f'{sy}→{cy}' for sy, cy in sorted(proxy_years.items()))
         metadata_comments.append(
             f"// METADATA - Proxy_Years: {proxy_str}"
+        )
+
+    if loads_recur_every_year:
+        metadata_comments.append(
+            f"// METADATA - Recurring: the loads of {sim_years[-1]} are written with "
+            f"year \"all\" and recur in every simulation year"
         )
 
     _layer = str(ss_method_copernicus_layer_for_load)
@@ -3464,7 +3484,8 @@ def create_openwq_ss_json_from_loads(
                     days = calendar.monthrange(sim_year, int(month))[1]
                     daily_rate = load_kg / days
                     data_entries[str(sub_idx)] = [
-                            sim_year, int(month), "all", "all", "all", "all",
+                            ("all" if loads_recur_every_year else sim_year),
+                            int(month), "all", "all", "all", "all",
                             spatial_id, "all", _layer,
                             float(daily_rate),
                             "continuous", "day"
@@ -3675,7 +3696,10 @@ def set_ss_from_copernicus_lulc_with_loads(
         # Layer of the compartment that receives the load: "all" (every layer;
         # OpenWQ adds the row value to EACH cell it names, so every layer gets
         # the full load) or a layer number, e.g. 1 = top soil layer.
-        ss_method_copernicus_layer_for_load: Union[str, int] = "all"
+        ss_method_copernicus_layer_for_load: Union[str, int] = "all",
+        # True -> the loads of the last year of the period recur every year
+        # (rows written with year "all"); see create_openwq_ss_json_from_loads.
+        loads_recur_every_year: bool = False
 ):
     """
     Process Copernicus LULC data, calculate nutrient loads, and generate OpenWQ JSON.
@@ -3793,6 +3817,7 @@ def set_ss_from_copernicus_lulc_with_loads(
         temp_q10=temp_q10,
         temp_reference_c=temp_reference_c,
         ss_method_copernicus_layer_for_load=ss_method_copernicus_layer_for_load,
+        loads_recur_every_year=loads_recur_every_year,
     )
 
     return results, summaries, rasters, loads_df

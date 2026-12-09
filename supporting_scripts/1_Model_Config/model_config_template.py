@@ -626,6 +626,22 @@ ss_method_copernicus_period = None
 #   False → abort with an error explaining the mismatch
 ss_method_copernicus_use_proxy_if_outside_range = True
 
+# Should the loads recur every year?
+#   False → rows are written for each year of the period above, dated with that
+#           year (default). OpenWQ applies a row in its own year only, so a run
+#           after the period gets no land-cover loads.
+#   True  → the rows of the LAST year of the period are written with year "all":
+#           OpenWQ applies them in every simulation year. Use it for runs outside
+#           the period that must keep its loads (e.g. a forecast run with the
+#           loads of the calibration year). Values are those of that year (daily
+#           rates use its month lengths, so February keeps that year's length
+#           in every year). Not available with climate-dependent loads from a
+#           time series.
+#           Needs an OpenWQ build with commit a4d0152 (9 Dec 2026): older builds
+#           start a later month's row on the run's start day of month instead
+#           of day 1 (EWF_SS_runtimestart.cpp, UpdateAllElemTimeIncremts).
+ss_method_copernicus_loads_recur_every_year = False
+
 # Use built-in export coefficients (literature-based defaults)?
 #   True  → uses internal lookup table of nutrient loads per LULC class.
 #   False → you must provide custom coefficients below.
@@ -999,6 +1015,62 @@ user_observation_csv = None   # e.g., "/path/to/my_observations.csv"
 # Since river water-quality monitoring stations measure in-stream concentrations,
 # you will typically want to restrict observations to the river/runoff compartment:
 observation_compartments = ["RIVER_NETWORK_REACHES"]
+
+# ── Station placement on the river network (calibration observations) ──
+# How each observation station is assigned to a model reach.
+#
+#   None or {"method": "nearest"}   → nearest reach of river_network_shapefile
+#                                     (default; fine when the model network is as
+#                                     detailed as the rivers that are monitored)
+#   {"method": "upstream_area", …}  → the reach that drains the SAME AREA as the
+#                                     river the station is on
+#
+# Use "upstream_area" when the model network is coarser than the real one (a
+# gridded host such as LISFLOOD, or a network that only draws the larger rivers).
+# With "nearest", a station on a small tributary is then put on the main river
+# beside it, and the calibration fits the main river to tributary chemistry.
+#
+# "upstream_area" works in two steps, and LEAVES OUT every station it cannot
+# place with confidence:
+#   1. the station's own river: nearest line of `reference_rivers` (a river map
+#      with an upstream-area attribute in km2, e.g. HydroRIVERS, field UPLAND_SKM)
+#      within `max_distance_m`. Left out when no river is that close, or when a
+#      river of another size is about as close (within
+#      max(max_distance_m, ambiguity_factor × distance to the nearest line)) — at
+#      a confluence or a tributary mouth the nearest drawn line is often not the
+#      sampled river. Every mapped river counts for this, however small;
+#      `ambiguity_min_area_km2` > 0 ignores the rivers below that size (more
+#      stations kept, more of them wrong).
+#   2. the model reach: among the reaches of river_network_shapefile within
+#      `search_radius_km` of the station, the one whose upstream area
+#      (`model_area_field`, km2) is closest to the station's; left out when the
+#      two differ by more than `area_tolerance` (0.30 → ratio within 1/1.3–1.3),
+#      or when the river is smaller than `min_upstream_area_km2`.
+# river_network_shapefile must therefore hold every reach a station may be put
+# on, down to min_upstream_area_km2, and carry its upstream area.
+#
+# The decision for every station (placed / left out, with the reason, both
+# areas and the reach) is written to
+#   <dir2save_input_files>/openwq_in/station_placement/station_placement.csv
+# and copied next to the calibration's calibration_observations.csv. CHECK IT:
+# a river that is not on the reference map (a canal, a reservoir arm) cannot be
+# recognised; list such stations in "exclude_stations". The saved table is reused while these settings are unchanged, so
+# the reference map is only needed on the machine where the table is first made.
+#
+#   observation_station_placement = {
+#       "method": "upstream_area",
+#       "reference_rivers": "/path/to/HydroRIVERS_v10_eu.shp",
+#       "reference_area_field": "UPLAND_SKM",   # km2
+#       "model_area_field": "upArea_km2",       # column of river_network_shapefile, km2
+#       "max_distance_m": 500,
+#       "ambiguity_factor": 3,
+#       "ambiguity_min_area_km2": 0,
+#       "area_tolerance": 0.30,
+#       "search_radius_km": 5,
+#       "min_upstream_area_km2": 1000,
+#       "exclude_stations": [],                 # station ids to leave out after the check
+#   }
+observation_station_placement = None
 
 
 # ╔════════════════════════════════════════════════════════════════════════╗

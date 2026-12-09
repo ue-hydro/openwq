@@ -3101,10 +3101,13 @@ analyses (<code>supporting_scripts/4_Scenarios/scenario_config_template.py</code
             if isinstance(fluxes_conc_to_print, dict) else []
         _cmp_and_flux = _cmp_default + [f for f in _flux_names if f not in _cmp_default]
         _cmp_str = ', '.join(f'"{c}"' for c in _cmp_and_flux)
-        # Outputs that live on river reaches (coupled SUMMA + mizuRoute): they
-        # are joined to the river shapefile, the others to the basin shapefile.
-        _river_cmps = [c for c in _cmp_and_flux
-                       if str(c).upper() in ('RIVER_NETWORK_REACHES', 'QLOCAL_OUT', 'REACH_OUTFLOW')]
+        # Outputs that live on river reaches (coupled SUMMA + mizuRoute; the
+        # CHANNEL compartment of LISFLOOD, where land and river are one model):
+        # they are joined to the river shapefile, the others to the basin shapefile.
+        _river_names = {'RIVER_NETWORK_REACHES', 'QLOCAL_OUT', 'REACH_OUTFLOW'}
+        if str(hostmodel).lower() == 'lisflood':
+            _river_names.add('CHANNEL')
+        _river_cmps = [c for c in _cmp_and_flux if str(c).upper() in _river_names]
         _land_cmps = [c for c in _cmp_and_flux if c not in _river_cmps]
         # Passed to Plot_h5_driver so the report's left-column nav separates
         # exported fluxes from compartments under their own group headers.
@@ -3663,11 +3666,12 @@ analyses (<code>supporting_scripts/4_Scenarios/scenario_config_template.py</code
         # Overlay only the observations inside the simulated period (None = all)
         if _obs_plot_param:
             _obs_plot_param += '    observation_period="simulation",\n'
-        # Coupled SUMMA + mizuRoute: tell the plot driver which outputs are
-        # river-based so they are joined (and stations matched) to reaches
+        # Coupled SUMMA + mizuRoute, and LISFLOOD (its CHANNEL): tell the plot
+        # driver which outputs are river-based so they are joined (and stations
+        # matched) to reaches instead of the basin / land-unit polygons
         _river_cmps_param = (
             f'    river_compartments={repr(_river_cmps)},\n'
-            if _coupled_river else '')
+            if (_coupled_river or (str(hostmodel).lower() == 'lisflood' and _river_cmps)) else '')
 
         _plot_all_body = (
             f'{_python_preamble()}\n'

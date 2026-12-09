@@ -1006,6 +1006,22 @@ def calibration_observations_stale(model_config: Dict[str, Any], csv_path: str) 
     clipped observations cannot be found, an existing CSV is kept."""
     if not csv_path or not os.path.isfile(csv_path):
         return False
+    # station placement by upstream area: the CSV is stale when the placement
+    # settings (or the list of excluded stations) changed since it was prepared
+    try:
+        _pc = get_station_placement(model_config)
+        if _pc["method"] == "upstream_area":
+            import json as _json
+            _meta = os.path.join(station_placement_dir(model_config) or "", "station_placement.json")
+            if not os.path.isfile(_meta):
+                return True
+            _saved = _json.load(open(_meta, encoding="utf-8"))
+            if (_saved.get("settings") != _placement_signature(_pc)
+                    or sorted(_saved.get("exclude_stations") or [])
+                    != sorted(str(x) for x in (_pc.get("exclude_stations") or []))):
+                return True
+    except Exception:
+        pass
     try:
         d = _obs_sources_lib().find_clipped_obs_dir(_dir2save(model_config))
     except Exception:
@@ -1725,6 +1741,196 @@ def prepare_multisource_calibration_csv(model_config: Dict[str, Any],
                                 output_dir, 'multi', _log)
 
 
+# ── Station placement (observation_station_placement in the model config) ────
+STATION_PLACEMENT_DIRNAME = "station_placement"
+_PLACEMENT_DEFAULTS = {
+    "method": "nearest",              # "nearest" | "upstream_area"
+    "reference_rivers": None,         # line map with an upstream-area attribute (km2)
+    "reference_area_field": "UPLAND_SKM",
+    "model_area_field": None,         # upstream-area column (km2) of river_network_shapefile
+    "max_distance_m": 500.0,          # station -> reference river
+    "ambiguity_factor": 3.0,          # another river within max(max_distance, factor x distance)
+    "ambiguity_min_area_km2": 0.0,    # rivers smaller than this do not make a station ambiguous
+    "area_tolerance": 0.30,           # station river vs model reach (ratio within 1/1.3 .. 1.3)
+    "search_radius_km": 5.0,          # model reaches looked at around the station
+    "min_upstream_area_km2": 0.0,     # smaller rivers are left out
+    "exclude_stations": [],           # station ids left out after checking the table
+}
+
+
+def get_station_placement(model_config: Dict[str, Any]) -> Dict[str, Any]:
+    """The model config's ``observation_station_placement`` with defaults filled
+    in. ``method`` is ``"nearest"`` (default: nearest reach, as before) or
+    ``"upstream_area"`` (reach that drains the same area as the station's river)."""
+    raw = model_config.get("observation_station_placement") or {}
+    if isinstance(raw, str):
+        raw = {"method": raw}
+    unknown = sorted(set(raw) - set(_PLACEMENT_DEFAULTS))
+    if unknown:
+        raise ValueError(f"observation_station_placement: unknown key(s) {unknown}; "
+                         f"allowed: {sorted(_PLACEMENT_DEFAULTS)}")
+    cfg = dict(_PLACEMENT_DEFAULTS)
+    cfg.update(raw)
+    cfg["method"] = str(cfg["method"] or "nearest").strip().lower()
+    if cfg["method"] not in ("nearest", "upstream_area"):
+        raise ValueError("observation_station_placement: method must be 'nearest' or "
+                         f"'upstream_area' (got {cfg['method']!r})")
+    return cfg
+
+
+def station_placement_dir(model_config: Dict[str, Any]) -> Optional[str]:
+    """``<dir2save_input_files>/openwq_in/station_placement``: where the
+    placement table of a run is kept (it travels with the case, so a machine
+    without the reference river map reuses it)."""
+    d = _dir2save(model_config)
+    return os.path.join(str(d), "openwq_in", STATION_PLACEMENT_DIRNAME) if d else None
+
+
+def _placement_signature(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    sig = {k: cfg[k] for k in sorted(cfg) if k not in ("reference_rivers", "exclude_stations")}
+    # the map is named by its file name: the same case is read on other machines
+    sig["reference_rivers"] = os.path.basename(str(cfg.get("reference_rivers") or ""))
+    return sig
+
+
+def match_observation_stations(model_config: Dict[str, Any],
+                               station_locations: Dict[str, tuple],
+                               river_gj, basin_gj, sm,
+                               log=None, output_dir: Optional[str] = None,
+                               match_kwargs: Optional[Dict[str, Any]] = None):
+    """Station -> model feature, following ``observation_station_placement``.
+
+    ``nearest`` (default) is the shared :func:`spatial_matching.match_stations`.
+    ``upstream_area`` places each station on the river reach that drains the same
+    area as the river the station is on and leaves out the stations for which
+    that cannot be told (see ``spatial_matching.match_stations_by_upstream_area``).
+    The decision for every station is written to
+    ``<case>/openwq_in/station_placement/station_placement.csv`` (and copied to
+    ``output_dir``); a saved table made with the same settings is reused, so the
+    reference river map is only needed where the table is first made.
+
+    Returns ``(station_to_feature, primary_stations)``.
+    """
+    import json as _json
+    import pandas as pd
+    _log = log or (lambda *a, **k: None)
+    spatial = get_spatial_mapping(model_config)
+    cfg = get_station_placement(model_config)
+    kw = dict(match_kwargs or {})
+    target = str(kw.get("target") or "").lower()
+    host = spatial.get("hostmodel", "")
+    on_basins = (target == "basin") or (host == "summa" and target != "river")
+    if cfg["method"] == "nearest" or on_basins:
+        if cfg["method"] != "nearest":
+            _log("observation_station_placement 'upstream_area' applies to river "
+                 "reaches; these stations are matched to basin polygons")
+        return sm.match_stations(
+            station_locations, hostmodel=host,
+            river_geojson=river_gj, basin_geojson=basin_gj,
+            river_mapping_key=spatial.get("river_network_mapping_key") or "SegId",
+            basin_mapping_key=spatial.get("basin_mapping_key") or "HRU_ID",
+            log=_log, **kw)
+
+    if not river_gj:
+        raise ValueError("observation_station_placement 'upstream_area' needs "
+                         "river_network_shapefile")
+    key = spatial.get("river_network_mapping_key") or "SegId"
+    area_key = cfg.get("model_area_field")
+    if not area_key:
+        raise ValueError("observation_station_placement: set 'model_area_field' to the "
+                         "upstream-area column (km2) of river_network_shapefile")
+    pdir = station_placement_dir(model_config)
+    table = os.path.join(pdir, "station_placement.csv") if pdir else None
+    meta = os.path.join(pdir, "station_placement.json") if pdir else None
+    sig = _placement_signature(cfg)
+    rows = None
+    if table and meta and os.path.isfile(table) and os.path.isfile(meta):
+        try:
+            saved = _json.load(open(meta, encoding="utf-8"))
+            df = pd.read_csv(table, dtype={"station_id": str, "reach_id": str,
+                                           "nearest_reach_id": str}, keep_default_na=False)
+            have = set(df["station_id"].astype(str))
+            if saved.get("settings") == sig and set(map(str, station_locations)) <= have:
+                rows = df[df["station_id"].isin(set(map(str, station_locations)))].to_dict("records")
+                _log(f"Station placement: reusing {table}")
+        except Exception as e:
+            _log(f"Station placement: saved table not usable ({e}); placing again")
+            rows = None
+    if rows is None:
+        ref = cfg.get("reference_rivers")
+        if not ref or not os.path.isfile(str(ref)):
+            raise FileNotFoundError(
+                "observation_station_placement 'upstream_area': the reference river map "
+                f"{ref!r} is not on this machine and no placement table made with these "
+                f"settings is saved in {pdir}")
+        areas = sm.station_areas_from_reference_rivers(
+            station_locations, str(ref),
+            area_field=cfg["reference_area_field"],
+            max_distance_m=float(cfg["max_distance_m"]),
+            ambiguity_factor=float(cfg["ambiguity_factor"]),
+            area_tolerance=float(cfg["area_tolerance"]),
+            ambiguity_min_area_km2=float(cfg["ambiguity_min_area_km2"]),
+            log=_log)
+        for v in areas.values():
+            v["source"] = os.path.basename(str(ref))
+        _, rows = sm.match_stations_by_upstream_area(
+            station_locations, river_gj, mapping_key=key, reach_area_key=area_key,
+            station_areas=areas,
+            area_tolerance=float(cfg["area_tolerance"]),
+            search_radius_km=float(cfg["search_radius_km"]),
+            min_upstream_area_km2=float(cfg["min_upstream_area_km2"]),
+            log=_log)
+        if pdir:
+            os.makedirs(pdir, exist_ok=True)
+            pd.DataFrame(rows, columns=sm.PLACEMENT_COLUMNS).to_csv(table, index=False)
+            with open(meta, "w", encoding="utf-8") as f:
+                _json.dump({"settings": sig, "n_stations": len(rows),
+                            "n_placed": sum(1 for r in rows if r["status"] == "placed"),
+                            "exclude_stations": []},
+                           f, indent=1)
+    # stations the user left out after checking the table (written back to it)
+    _excl = {str(x) for x in (cfg.get("exclude_stations") or [])}
+    _changed = False
+    for r in rows:
+        if str(r["station_id"]) in _excl and r.get("status") == "placed":
+            r["status"] = "left out"
+            r["reason"] = "excluded by the user (exclude_stations)"
+            _changed = True
+        elif (str(r["station_id"]) not in _excl
+              and str(r.get("reason", "")).startswith("excluded by the user")
+              and str(r.get("reach_id", "")) != ""):
+            r["status"] = "placed"
+            r["reason"] = ""
+            _changed = True
+    if _changed and table:
+        try:
+            pd.DataFrame(rows, columns=sm.PLACEMENT_COLUMNS).to_csv(table, index=False)
+        except Exception as e:
+            _log(f"Station placement: could not update {table}: {e}")
+    s2f = {str(r["station_id"]): str(r["reach_id"]) for r in rows
+           if r.get("status") == "placed" and str(r.get("reach_id", "")) != ""}
+    if meta and os.path.isfile(meta):
+        try:
+            _m = _json.load(open(meta, encoding="utf-8"))
+            if sorted(_m.get("exclude_stations") or []) != sorted(_excl):
+                _m["exclude_stations"] = sorted(_excl)
+                with open(meta, "w", encoding="utf-8") as f:
+                    _json.dump(_m, f, indent=1)
+        except Exception as e:
+            _log(f"Station placement: could not update {meta}: {e}")
+    left = [r for r in rows if r.get("status") != "placed"]
+    _log(f"Station placement by upstream area: {len(s2f)} of {len(rows)} stations placed "
+         f"on {len(set(s2f.values()))} reaches; {len(left)} left out")
+    if output_dir and table and os.path.isfile(table):
+        try:
+            import shutil as _sh
+            os.makedirs(output_dir, exist_ok=True)
+            _sh.copyfile(table, os.path.join(output_dir, "station_placement.csv"))
+        except Exception as e:
+            _log(f"Station placement: could not copy the table to {output_dir}: {e}")
+    return s2f, set(s2f.keys())
+
+
 def _match_and_write_obs(model_config: Dict[str, Any],
                          station_locations: Dict[str, tuple],
                          records: List[Dict[str, Any]],
@@ -1773,16 +1979,11 @@ def _match_and_write_obs(model_config: Dict[str, Any],
         _match_kwargs['target'] = _target
         _log(f"Coupled land + river run: stations matched to the "
              f"{'river reaches' if _target == 'river' else 'basin polygons'}")
-    s2f, primary = sm.match_stations(
-        station_locations,
-        hostmodel=hostmodel,
-        river_geojson=river_gj,
-        basin_geojson=basin_gj,
-        river_mapping_key=spatial.get('river_network_mapping_key') or 'SegId',
-        basin_mapping_key=spatial.get('basin_mapping_key') or 'HRU_ID',
-        log=_log,
-        **_match_kwargs,
-    )
+    # nearest feature, or the reach that drains the same area as the station's
+    # river (observation_station_placement in the model config)
+    s2f, primary = match_observation_stations(
+        model_config, station_locations, river_gj, basin_gj, sm,
+        log=_log, output_dir=output_dir, match_kwargs=_match_kwargs)
     if not s2f:
         _log("No observation stations matched a model feature.")
         return None

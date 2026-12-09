@@ -1248,6 +1248,10 @@ def Gen_Input_Driver(
     _climate_dep = bool(kwargs.get("climate_dependency", False))
     _clim_active = (_lulc_loads == "dynamic" and _climate_dep)
     _clim_timeseries = _clim_active and str(ss_climate_data_type).lower() == "time_series"
+    # Loads that recur every year (model config:
+    # ss_method_copernicus_loads_recur_every_year): the rows of the last year of
+    # ss_method_copernicus_period are written with year "all".
+    _loads_recur = bool(kwargs.get("ss_method_copernicus_loads_recur_every_year", False))
 
     # ── LULC source selection (single source) ───────────────────────────
     # Accept the singular `lulc_source` (string); a legacy plural `lulc_sources`
@@ -1406,8 +1410,18 @@ def Gen_Input_Driver(
             temp_reference_c=ss_climate_temp_reference_c if ss_climate_data else 15.0,
             lulc_sources=_lulc_sources,
             lulc_raster_pixel_area=kwargs.get("lulc_raster_pixel_area", "nominal"),
+            loads_recur_every_year=_loads_recur,
         )
     elif ss_method == "based_on_lulc" and _clim_timeseries:
+
+        if _loads_recur:
+            raise ValueError(
+                "ss_method_copernicus_loads_recur_every_year = True cannot be used with "
+                "climate-dependent loads from a time series (lulc_loads = 'dynamic', "
+                "climate_dependency = True, ss_climate_data_type = 'time_series'): those "
+                "loads follow the climate of each year. Set it to False and list the "
+                "years to write in ss_method_copernicus_period."
+            )
 
         # Resolve the monthly climate (precip + temperature) per the selected
         # source: a hand-entered fixed dict, or a NetCDF/CSV time series read
