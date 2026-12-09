@@ -74,6 +74,27 @@ _ALGO_DISPLAY = {
 # NOT complete, a --resume continues it (and removes the marker).
 STOPPED_FOR_TIME_MARKER = "STOPPED_FOR_TIME.txt"
 
+# Written in <work_dir>/results after a separable search (a cascade level with
+# several zones): the evaluation whose parameter values the search KEPT. That is
+# the combined best (each zone's values from its own best run, evaluated once
+# at the end), which is not always the run with the lowest pooled objective.
+# The results files, the report and the output pruning follow this record.
+KEPT_EVAL_FILE = "kept_evaluation.json"
+
+
+def _kept_eval_dir(work_dir) -> Optional[str]:
+    """Folder of the evaluation named in ``results/kept_evaluation.json`` when
+    its model output is still on disk, else ``None``."""
+    try:
+        with open(Path(work_dir) / "results" / KEPT_EVAL_FILE) as f:
+            rec = json.load(f)
+        d = Path(work_dir) / "evaluations" / str(rec["folder"])
+        if d.is_dir() and any((d / "openwq_out").rglob("*.h5")):
+            return str(d)
+    except Exception:
+        pass
+    return None
+
 
 def _job_deadline(reserve_min: Optional[float] = None) -> Optional[float]:
     """Epoch seconds by which the last evaluation must have finished, or None
@@ -755,9 +776,11 @@ def run_calibration(
     # Get temporal resolution settings from kwargs
     temporal_resolution = kwargs.get("temporal_resolution", "native")
     aggregation_method = kwargs.get("aggregation_method", "mean")
+    station_aggregation = kwargs.get("station_aggregation") or "pooled"
 
     logger.info(f"Temporal resolution: {temporal_resolution}")
     logger.info(f"Aggregation method: {aggregation_method}")
+    logger.info(f"Stations combined: {station_aggregation}")
 
     # Resolve host-aware spatial mapping (mirrors Gen_Report convention).
     # Re-import defensively in case the obs-path branch above didn't fire
@@ -785,6 +808,7 @@ def run_calibration(
         metric_focus=kwargs.get("metric_focus", "both"),
         # score the calibration window only (the spin-up is simulated, not scored)
         score_period=kwargs.get("calibration_period"),
+        station_aggregation=station_aggregation,
     )
 
     checkpoint_mgr = CheckpointManager(work_dir / "checkpoints")
@@ -1824,6 +1848,10 @@ def run_calibration(
                 except Exception:
                     pass
                 _prior_sep.append((x, _so))
+            try:                                # a record of an earlier search of this folder
+                (work_dir / "results" / KEPT_EVAL_FILE).unlink()
+            except OSError:
+                pass
             optimizer = SeparableParallelDDS(
                 n_params=len(calibration_parameters), bounds=bounds_opt,
                 param_names=param_names, groups=_groups,
@@ -1917,6 +1945,54 @@ def run_calibration(
     # Save results
     results_dir = work_dir / "results"
     result.save(results_dir / "optimization_results.json")
+
+    # A separable search keeps the COMBINED best: each group's values from its
+    # own best run, evaluated once at the end. That run does not always have the
+    # lowest pooled objective, which is what the objective function tracks as
+    # "best". Everything written from here on (matched and simulated series,
+    # plots, report, output pruning) has to describe the run whose values are
+    # kept, so record it and take its series.
+    _kept_rec = None
+    if kwargs.get("separable_groups") and not getattr(result, "stopped_for_time", False):
+        try:
+            _xb = np.asarray(result.best_params, dtype=float)
+            _same = [int(h[0]) for h in result.history
+                     if np.allclose(np.asarray(h[2], dtype=float), _xb, rtol=0, atol=1e-12)]
+            if _same:
+                _kid = _same[-1] + int(start_eval)
+                _kdir = work_dir / "evaluations" / f"eval_{_kid:04d}"
+                _low = min(result.history, key=lambda h: h[1])
+                _kept_rec = {
+                    "eval_id": _kid, "folder": _kdir.name,
+                    "objective": float(result.best_objective),
+                    "lowest_objective_eval": int(_low[0]) + int(start_eval),
+                    "lowest_objective": float(_low[1]),
+                    "why": "combined best of a separable search: each group's values "
+                           "come from its own best run"}
+                if (_kdir / "openwq_out").is_dir() and any((_kdir / "openwq_out").rglob("*.h5")):
+                    obj_func._best_obj = None          # this run's series become "the best"
+                    obj_func.compute(_kdir / "openwq_out")
+                    if _kept_rec["eval_id"] != _kept_rec["lowest_objective_eval"]:
+                        logger.info(
+                            "Separable search: results describe the kept evaluation %d (pooled "
+                            "objective %.6f), not evaluation %d with the lowest pooled objective "
+                            "(%.6f)", _kid, _kept_rec["objective"],
+                            _kept_rec["lowest_objective_eval"], _kept_rec["lowest_objective"])
+                else:
+                    logger.warning("Separable search: the kept evaluation %s has no model "
+                                   "output on disk; the results files describe the "
+                                   "lowest-objective run instead", _kdir.name)
+        except Exception as _e:
+            logger.warning(f"Separable search: kept evaluation not recorded ({_e})")
+            _kept_rec = None
+    try:
+        if _kept_rec:
+            with open(results_dir / KEPT_EVAL_FILE, "w") as f:
+                json.dump(_kept_rec, f, indent=2)
+        elif (results_dir / KEPT_EVAL_FILE).exists():
+            (results_dir / KEPT_EVAL_FILE).unlink()
+    except OSError as _e:
+        logger.warning(f"Could not update {KEPT_EVAL_FILE}: {_e}")
     if getattr(result, "stopped_for_time", False):
         with open(results_dir / STOPPED_FOR_TIME_MARKER, "w") as f:
             f.write("This search stopped because the next evaluation would not finish before "
@@ -2232,6 +2308,7 @@ def run_calibration(
         "objective_function": objective_function,
         "temporal_resolution": kwargs.get("temporal_resolution", "native"),
         "aggregation_method": kwargs.get("aggregation_method", "mean"),
+        "station_aggregation": kwargs.get("station_aggregation") or "pooled",
         "calibration_targets": calibration_targets or {},
         "random_seed": random_seed,
         "early_stop_patience": early_stop_patience,
@@ -2310,7 +2387,8 @@ _PRUNED_MARKER = "PRUNED_OUTPUT.txt"
 
 def _prune_eval_outputs(work_dir, keep: int) -> int:
     """Delete the HDF5 output of every evaluation except the ``keep`` best
-    (lowest objective) successful ones. Returns the number pruned."""
+    (lowest objective) successful ones and the evaluation whose values were
+    kept (``results/kept_evaluation.json``). Returns the number pruned."""
     import re as _re
     work_dir = Path(work_dir)
     scored = []
@@ -2327,8 +2405,11 @@ def _prune_eval_outputs(work_dir, keep: int) -> int:
         scored.append((o, d))
     scored.sort(key=lambda x: x[0])
     keep = max(1, int(keep))
+    _kept = _kept_eval_dir(work_dir)       # the run whose values were kept (separable search)
     n_pruned, freed = 0, 0
     for o, d in scored[keep:]:
+        if _kept and str(d) == _kept:
+            continue
         out = d / "openwq_out"
         h5s = list(out.rglob("*.h5")) if out.is_dir() else []
         if not h5s:
@@ -2583,6 +2664,11 @@ def _best_eval_dir(work_dir):
     evdir = Path(work_dir) / "evaluations"
     if not evdir.is_dir():
         return None
+    # a separable search keeps the combined best, which need not be the run
+    # with the lowest pooled objective: that run is the one to report
+    _kept = _kept_eval_dir(work_dir)
+    if _kept:
+        return _kept
     best = None
     for d in _glob.glob(str(evdir / "eval_*")):
         f = os.path.join(d, "objective.txt")
@@ -2665,7 +2751,8 @@ def _run_validation_and_combine(*, work_dir, results_dir, validation_period,
             use_primary_only=getattr(obj_func, "use_primary_only", True),
             zone_select=getattr(obj_func, "zone_select", None),
             metric_focus=getattr(obj_func, "metric_focus", "both"),
-            score_period=score_period)
+            score_period=score_period,
+            station_aggregation=getattr(obj_func, "station_aggregation", "pooled"))
 
     # Calibration half + best parameters from the GLOBAL-best eval folder
     # (ground truth across all runs/resumes) — independent of obj_func's

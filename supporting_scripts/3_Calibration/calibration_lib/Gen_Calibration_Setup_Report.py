@@ -425,6 +425,7 @@ def _build_settings_section(settings: Dict[str, Any]) -> str:
         ("Objective Function", settings.get("objective_function", "KGE")),
         ("Temporal Resolution", settings.get("temporal_resolution", "native")),
         ("Aggregation Method", settings.get("aggregation_method", "mean")),
+        ("Combine stations", settings.get("station_aggregation", "pooled")),
         ("Random Seed", str(settings.get("random_seed", "None"))),
         ("Early stop (DDS patience)", _early_stop_label(settings)),
         ("Convergence stop (PDDS)",
@@ -2112,7 +2113,35 @@ def generate_interactive_setup(
                     _keep_dirs.append(_tsub)
             except Exception:
                 pass
+        # Code record: the git state of the openWQ clone whose calibration_lib +
+        # config_support_lib this report ships (written into every job's
+        # owq_code_version.json). Uncommitted changes make a calibration that
+        # cannot be rebuilt from git, so they are named here and in the record.
+        def _git_state(_p):
+            import subprocess as _sp
+            try:
+                _h = _sp.run(["git", "-C", _p, "rev-parse", "HEAD"], stdout=_sp.PIPE,
+                             stderr=_sp.DEVNULL, universal_newlines=True).stdout.strip()
+                if not _h:
+                    return {"path": _p, "git": False}
+                _br = _sp.run(["git", "-C", _p, "rev-parse", "--abbrev-ref", "HEAD"], stdout=_sp.PIPE,
+                              stderr=_sp.DEVNULL, universal_newlines=True).stdout.strip()
+                _st = _sp.run(["git", "-C", _p, "status", "--porcelain", "--untracked-files=no"],
+                              stdout=_sp.PIPE, stderr=_sp.DEVNULL, universal_newlines=True).stdout
+                _dirty = [x[3:] for x in _st.splitlines() if x.strip()]
+                return {"path": _p, "commit": _h, "branch": _br, "dirty": bool(_dirty),
+                        "dirty_files": _dirty[:50]}
+            except Exception:
+                return {"path": _p, "git": False}
+        _code_versions = {"generated_utc": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                          "openwq_clone": _git_state(os.path.dirname(_supp_dir))}
+        if (_code_versions["openwq_clone"] or {}).get("dirty"):
+            logger.warning("Code record: the openWQ clone %s has uncommitted changes (%s) - a calibration "
+                           "run from this report cannot be rebuilt from git. Commit them first.",
+                           os.path.dirname(_supp_dir),
+                           ", ".join(_code_versions["openwq_clone"].get("dirty_files", [])[:5]))
         _hpc_baked = {
+            "code_versions": _code_versions,
             "src_roots": _src_roots,
             "common_root": _common_root,
             "run_local": _run_local,
@@ -3056,6 +3085,13 @@ def _build_interactive_settings_section(container_runtime_default: str = "docker
                 "Aggregate obs/model to this scale before computing metrics")}
             {rh.build_form_select("aggregation_method", "Aggregation Method",
                 ["mean", "median"], "mean")}
+            {rh.build_form_select("station_aggregation", "Combine stations",
+                ["pooled", "station_median", "station_mean_bounded"], "pooled",
+                "pooled = all stations' samples as ONE series (a better pooled fit can come "
+                "from matching the spread between stations while single stations get worse). "
+                "station_median = median of the per-station values. station_mean_bounded = "
+                "1 - mean of E/(2-E) over stations (E = per-station KGE/NSE): every station "
+                "counts, none can dominate.")}
         </div>
         <div class="form-row">
             {rh.build_form_select("metric_focus", "Objective focus",
@@ -5823,6 +5859,8 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     s.metric_focus = _mfEl ? _mfEl.value : 'both';
     s.temporal_resolution = document.getElementById('temporal_resolution').value;
     s.aggregation_method = document.getElementById('aggregation_method').value;
+    const _saEl = document.getElementById('station_aggregation');
+    s.station_aggregation = _saEl ? _saEl.value : 'pooled';
     s.random_seed = parseInt(document.getElementById('random_seed').value) || 42;
     // DDS early stop (patience): OFF -> null -> `None` (run the full budget).
     var _esEl = document.getElementById('early_stop_enabled');
@@ -6174,6 +6212,10 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     lines.push('metric_focus = ' + pyRepr(s.metric_focus || 'both'));
     lines.push('temporal_resolution = ' + pyRepr(s.temporal_resolution));
     lines.push('aggregation_method = ' + pyRepr(s.aggregation_method));
+    lines.push('# How stations are combined into the minimized value: "pooled" (all');
+    lines.push('# samples as one series), "station_median" or "station_mean_bounded"');
+    lines.push('# (1 - mean of E/(2-E) over the per-station efficiencies E).');
+    lines.push('station_aggregation = ' + pyRepr(s.station_aggregation || 'pooled'));
     lines.push('random_seed = ' + pyRepr(s.random_seed));
     lines.push('# DDS early stop ("patience"): None = OFF (run the full max_evaluations');
     lines.push('# budget, recommended); an integer N = stop as soon as N consecutive');
@@ -6444,6 +6486,7 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     lines.push('        "objective_function": objective_function,');
     lines.push('        "temporal_resolution": temporal_resolution,');
     lines.push('        "aggregation_method": aggregation_method,');
+    lines.push('        "station_aggregation": station_aggregation,');
     lines.push('        "calibration_targets": calibration_targets,');
     lines.push('        "objective_weights": objective_weights,');
     lines.push('        "random_seed": random_seed,');
@@ -6555,6 +6598,7 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     lines.push('        spinup_period=spinup_period,');
     lines.push('        temporal_resolution=temporal_resolution,');
     lines.push('        aggregation_method=aggregation_method,');
+    lines.push('        station_aggregation=station_aggregation,');
     // Runtime chosen in the setup report (docker / apptainer), overriding
     // whatever the model config defaulted to.
     lines.push('        container_runtime=container_runtime,');
@@ -7050,7 +7094,10 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     L.push('# If nothing was activated above, fall back to the venv that step 3.2 built');
     L.push('# at $HPC_BASE/calib_venv (from requirements.txt), so the job uses the SAME');
     L.push('# env the one-time setup created and activation cannot be mis-wired.');
-    L.push('if [ -z "${VIRTUAL_ENV:-}" ] && [ -z "${CONDA_PREFIX:-}" ] && [ -f "$HPC_BASE/calib_venv/bin/activate" ]; then');
+    L.push('# A follow-up job that this job submits itself (sbatch --export=ALL) inherits');
+    L.push('# VIRTUAL_ENV but not a working PATH (the module load above puts its own');
+    L.push('# python first), so the venv is activated again when VIRTUAL_ENV is this venv.');
+    L.push('if [ -z "${CONDA_PREFIX:-}" ] && [ -f "$HPC_BASE/calib_venv/bin/activate" ] && { [ -z "${VIRTUAL_ENV:-}" ] || [ "${VIRTUAL_ENV:-}" = "$HPC_BASE/calib_venv" ]; }; then');
     L.push('  echo "Activating calibration venv: $HPC_BASE/calib_venv"');
     L.push('  source "$HPC_BASE/calib_venv/bin/activate"');
     L.push('fi');
@@ -7186,6 +7233,66 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     L.push('# limit, resubmit the same file with OWQ_RUN_MODE=--resume, e.g.:');
     L.push('#   sbatch --export=ALL,HPC_BASE="$HPC_BASE",OWQ_RUN_MODE=--resume ' + name);
     L.push('RUN_MODE="${OWQ_RUN_MODE:---clean}"');
+    // Code record: one entry per job in owq_code_version.json next to each run
+    // script - the git state of the clone that generated the configs (baked at
+    // report time), the HPC repos, the openWQ build, the shipped calibration
+    // code (md5 per file), the Python packages and the config files.
+    L.push('# ── Code record (owq_code_version.json next to each run script, one entry per job) ──');
+    L.push("export OWQ_CODE_GENERATED='" + JSON.stringify((HPC && HPC.code_versions) || {}).split("'").join("") + "'");
+    L.push('owq_code_version() {   # $1 = run script');
+    L.push('  "$PY" - "$1" "$RUN_MODE" <<\'PYVER\' || echo "WARNING: code record not written for $1" >&2');
+    L.push('import hashlib, json, os, subprocess, sys, datetime, platform, glob');
+    L.push('run = os.path.abspath(sys.argv[1]); d = os.path.dirname(run); E = os.environ');
+    L.push('def md5(p):');
+    L.push('    try:');
+    L.push('        with open(p, "rb") as f: return hashlib.md5(f.read()).hexdigest()');
+    L.push('    except Exception: return None');
+    L.push('def sh(a):');
+    L.push('    try: return subprocess.run(a, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True).stdout');
+    L.push('    except Exception: return ""');
+    L.push('def git(p):');
+    L.push('    if not p or not os.path.isdir(p): return None');
+    L.push('    h = sh(["git", "-C", p, "rev-parse", "HEAD"]).strip()');
+    L.push('    if not h: return {"path": p, "git": False}');
+    L.push('    st = [x[3:] for x in sh(["git", "-C", p, "status", "--porcelain", "--untracked-files=no"]).splitlines() if x.strip()]');
+    L.push('    return {"path": p, "commit": h, "dirty": bool(st), "dirty_files": st[:50]}');
+    L.push('mc = ""');
+    L.push('try:');
+    L.push('    for line in open(run):');
+    L.push('        if line.startswith("model_config_path"):');
+    L.push('            mc = line.split("=", 1)[1].split("#")[0].strip().strip(chr(34)).strip(chr(39)); break');
+    L.push('except Exception: pass');
+    L.push('bundle = E.get("OWQ_BUNDLE", ""); files = {}');
+    L.push('if bundle and os.path.isdir(bundle):');
+    L.push('    for p in sorted(glob.glob(os.path.join(bundle, "**", "*.py"), recursive=True)):');
+    L.push('        if "__pycache__" not in p: files[os.path.relpath(p, bundle)] = md5(p)');
+    L.push('agg = hashlib.md5("".join(k + str(v) for k, v in sorted(files.items())).encode()).hexdigest() if files else None');
+    L.push('ld = E.get("LISFLOOD_OPENWQ_DIR", ""); build = {}');
+    L.push('for p in (glob.glob(os.path.join(ld, "openwq_py*.so")) if ld else []): build[p] = md5(p)');
+    L.push('exe = E.get("OWQ_EXEC_PATH", "")');
+    L.push('if exe and os.path.isfile(exe): build[exe] = md5(exe)');
+    L.push('repos = [git(p) for p in (E.get("LISFLOOD_OPENWQ_REPO"), os.path.join(ld, "openwq") if ld else None, E.get("OWQ_REPO"))]');
+    L.push('pf = sh([E.get("OWQ_REPLAY_PY") or sys.executable, "-m", "pip", "freeze"])');
+    L.push('cmd = ""');
+    L.push('for w in sh(["scontrol", "show", "job", str(E.get("SLURM_JOB_ID", ""))]).split():');
+    L.push('    if w.startswith("Command="): cmd = w[8:]');
+    L.push('try: gen = json.loads(E.get("OWQ_CODE_GENERATED") or "{}")');
+    L.push('except Exception: gen = {}');
+    L.push('rec = {"job_id": E.get("SLURM_JOB_ID"), "started_utc": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),');
+    L.push('       "host": platform.node(), "hpc_base": E.get("HPC_BASE"), "run_mode": sys.argv[2] if len(sys.argv) > 2 else "",');
+    L.push('       "generated_from": gen, "repos": [r for r in repos if r], "openwq_build_md5": build,');
+    L.push('       "calib_bundle": {"path": bundle, "md5_all_files": agg, "files": files},');
+    L.push('       "python": sys.version.split()[0], "pip_freeze_md5": hashlib.md5(pf.encode()).hexdigest(), "pip_freeze": pf.splitlines(),');
+    L.push('       "config_files_md5": {p: md5(p) for p in (run, mc, cmd) if p and os.path.isfile(p)}}');
+    L.push('out = os.path.join(d, "owq_code_version.json")');
+    L.push('try: hist = json.load(open(out))');
+    L.push('except Exception: hist = []');
+    L.push('if not isinstance(hist, list): hist = [hist]');
+    L.push('hist.append(rec)');
+    L.push('with open(out, "w") as f: json.dump(hist, f, indent=1)');
+    L.push('print("code record:", out, [(r.get("path"), (r.get("commit") or "no git")[:10], "DIRTY" if r.get("dirty") else "clean") for r in rec["repos"]])');
+    L.push('PYVER');
+    L.push('}');
     // exit code 75 of a run script = stopped before the job's time limit (not finished)
     var _chainN = parseInt(s.chain_jobs || 0) || 0;
     if (_chainN > 0) {
@@ -7256,10 +7363,12 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
       L.push('  if [ -n "$w" ] && [ "$SUMW" -gt 0 ]; then');
       L.push('    n=$(( w * NCORES / SUMW )); [ -n "$m" ] && [ "$n" -gt "$m" ] && n=$m; [ "$n" -lt 1 ] && n=1');
       L.push('  fi');
+      L.push('  owq_code_version "$r"');
       L.push('  ( cd "$(dirname "$r")" && OWQ_N_PARALLEL="$n" "$PY" "$(basename "$r")" $RUN_MODE ) > "$(dirname "$r")/calibration_run.log" 2>&1 &');
       L.push('  pids+=($!); echo "started $r (pid $!, parallel runs ${n:-as in its run script})"');
       L.push('done');
     } else {
+      L.push('owq_code_version "$RUN"');
       L.push('"$PY" "$(basename "$RUN")" $RUN_MODE &');
       L.push('pids=($!)');
     }
@@ -7880,6 +7989,17 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     L.push('    [ -d "$_h" ] && export OPENWQ_H5_SUPPORT_LIB="$_h" && break');
     L.push('  done');
     L.push('fi');
+    if (s.container_runtime === 'native') {
+      // LISFLOOD-openWQ: the model config locates the openWQ templates through
+      // LISFLOOD_OPENWQ_DIR, which the job script exports; without it the
+      // report cannot load the model config on the cluster.
+      var _lfDir4 = (s.hpc_lisflood_dir || '').replace(/\/+$/, '');
+      L.push('# LISFLOOD-openWQ fork on the HPC, as in the job script (the model config');
+      L.push('# reads the openWQ templates from LISFLOOD_OPENWQ_DIR).');
+      L.push('export LISFLOOD_OPENWQ_REPO="' + (_lfDir4 || '/path/to/lisflood-openwq') + '"'
+             + (_lfDir4 ? '' : '   # <-- EDIT: your clone of the fork'));
+      L.push('export LISFLOOD_OPENWQ_DIR="$LISFLOOD_OPENWQ_REPO/src/lisflood/openwq"');
+    }
     L.push('cd "$HPC_BASE' + _rel + '"');
     L.push('PY="$(command -v python3 || command -v python)"');
     L.push(': "${PY:?no python3/python on PATH - load a Python module / activate a venv above}"');
@@ -7922,6 +8042,27 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     L.push('#     "$HPC_USER@$HPC_HOST:$HPC_BASE' + _rel + '/results" \\');
     L.push('#     "$DEST/hpc_diagnostics/"');
     L.push('#   grep -E "penalty|No simulated|No matched|ERROR" "$DEST/hpc_diagnostics/calibration.log" | head');
+    // The report built on the cluster offers "Save the calibrated model config"
+    // with the cluster's paths. This block writes the same file for THIS
+    // computer from a copy of the calibrated values (results/, and wq_zones/
+    // of a sub-basin cascade) and the local model config.
+    var _mcLocal = (HPC && HPC.mc_path) || '<your model config .py>';
+    var _libLocal = ((HPC && HPC.calib_lib_src) || '<openWQ>/supporting_scripts/3_Calibration/calibration_lib')
+                    .replace(/\/+$/, '').replace(/\/calibration_lib$/, '');
+    L.push('');
+    L.push('# ---- OPTIONAL: the calibrated model config on THIS computer ----');
+    L.push('# The report above was built on the cluster, so its "Save the calibrated model');
+    L.push('# config" carries the cluster\'s paths. To write that file here, copy the calibrated');
+    L.push('# values into a SEPARATE hpc_results/ subfolder (your local results/ is not touched)');
+    L.push('# and build it from them with your local model config:');
+    L.push('#   mkdir -p "$DEST/hpc_results" && rsync -avz --exclude "all_simulated.csv" \\');
+    L.push('#     "$HPC_USER@$HPC_HOST:$HPC_BASE' + _rel + '/results" \\');
+    L.push('#     "$HPC_USER@$HPC_HOST:$HPC_BASE' + _rel + '/wq_zones" \\');
+    L.push('#     "$DEST/hpc_results/"      # wq_zones exists for a sub-basin cascade only');
+    L.push('#   ( cd "' + _libLocal + '" && python -m calibration_lib.calibrated_config \\');
+    L.push('#       --model-config "' + _mcLocal + '" \\');
+    L.push('#       --calibration-dir "$DEST/hpc_results" --run-script "$DEST/' + _run + '" )');
+    L.push('# It prints the file it wrote and the command that generates the calibrated inputs.');
     return L.join('\n');
   }
   // Copy the FULL results/ folder HPC -> laptop, asking before overwriting a

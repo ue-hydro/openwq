@@ -142,6 +142,119 @@ def _zone_spec(param: Dict[str, Any], classes: Dict[str, List[float]], default: 
     return spec
 
 
+def _zone_subparams_of(p: Dict[str, Any], classes: Dict[str, List[float]], default: float,
+                       table_path: str, river_table_path: Optional[str], row_zoned: bool,
+                       mapping_source: Optional[str] = None) -> List[Dict[str, Any]]:
+    """One sub-parameter per zone in ``classes`` ({zone: [lo, hi]}), each
+    tagged with its parent (``regionalize_of`` or ``zone_of``) and its zone
+    (``subparam_key``). Rates and the load scale become per-cell maps on the
+    zone tables; load-shape parameters become row multipliers of the zone
+    (``row_zoned``, see :func:`_row_zoned`)."""
+    if row_zoned:
+        path = dict(p.get("path") or {})
+        subs = []
+        for z, (lo, hi) in classes.items():
+            s = {k: v for k, v in p.items() if k not in ("value",)}
+            s.update({
+                "name": f"{p['name']}@{z}",
+                "path": {**path, "zone": int(z), "zone_table": table_path,
+                         "zone_table_river": river_table_path},
+                "bounds": (float(lo), float(hi)),
+                "initial": float(default),
+                "zone_of": p["name"],
+                "subparam_key": str(z),
+                "description": f"{p.get('description', p['name'])} · zone {z}",
+            })
+            subs.append(s)
+        return subs
+    spec = _zone_spec(p, classes, default, table_path, river_table_path)
+    if mapping_source:
+        spec["mapping_source"] = mapping_source
+    subs = _ep.apply_regionalize_to_params([dict(p)], {p["name"]: spec})
+    return [s for s in subs if s.get("regionalize_group")]
+
+
+def final_parameter_set(work_dir, params: List[Dict[str, Any]], cfg: Optional[Dict[str, Any]] = None,
+                        model_config: Optional[Dict[str, Any]] = None,
+                        model_chain: Optional[List[Dict[str, Any]]] = None
+                        ) -> Optional[List[Dict[str, Any]]]:
+    """Every parameter of a cascade with the value it ended with (``value``),
+    in the form the stages hand to the parameter handler: one sub-parameter per
+    zone for the zone parameters (zone 0, the ungauged part, at the inherited
+    value) and the other parameters at their global-stage values. The global
+    value of a load-shape parameter stays in the list: it is the value of
+    every cell outside the zones.
+
+    Built from ``<work_dir>/wq_zones`` (``cascade_summary.json``, ``zones.json``
+    and the zone tables of THIS folder), so it also works on a copy of the
+    results made on another machine. ``params`` are the calibration parameters
+    of the run script, ``cfg`` its ``cascade`` settings. Returns ``None`` when
+    ``work_dir`` holds no cascade."""
+    work_dir = Path(work_dir)
+    zdir = work_dir / wq_zones.ZONES_DIRNAME
+    zones = wq_zones.load_zones(str(work_dir))
+    try:
+        with open(zdir / "cascade_summary.json") as f:
+            summary = json.load(f)
+    except (OSError, ValueError):
+        return None
+    stages = summary.get("stages") or []
+    if zones is None or not stages:
+        return None
+    cfg = dict(cfg or {})
+    inherit = cfg.get("inherit") or summary.get("inherit") or "global"
+    global_best = {k: float(v) for k, v in (stages[0].get("best") or {}).items()}
+    zone_values = {str(n): {int(z): float(v) for z, v in (d or {}).items()}
+                   for n, d in (summary.get("zone_values") or {}).items()}
+    network_cfg = model_chain[-1] if model_chain else model_config
+    network_index = (len(model_chain) - 1) if model_chain else 0
+    host = str((network_cfg or {}).get("hostmodel") or "").lower()
+    scale_rows = host == "lisflood"
+    coupled = (not model_chain and host == "summa"
+               and bool((network_cfg or {}).get("mizuroute_config_path")))
+    reaches, hrus = str(zdir / "zone_reaches.csv"), str(zdir / "zone_hrus.csv")
+
+    def _table(p):
+        mi = p.get("model_index")
+        if mi is None:
+            mi = _untag(p["name"])[0] or 0
+        if coupled:
+            return hrus
+        return reaches if (not model_chain or mi == network_index) else hrus
+
+    # per-cell zone maps take their cell mapping from a finished evaluation of
+    # the global stage, as the stages do (not needed for row multipliers)
+    pinned = None
+    done = []
+    for f in (work_dir / "stage_00_global" / "evaluations").glob("eval_*/objective.txt"):
+        h5 = f.parent / "openwq_out" / "HDF5"
+        if h5.is_dir() and any(h5.glob("*.h5")):
+            try:
+                done.append((float(open(f).readline().split()[1]), str(h5)))
+            except Exception:
+                continue
+    if done:
+        pinned = sorted(done)[0][1]
+
+    out: List[Dict[str, Any]] = []
+    for p in params:
+        if p["name"] not in zone_values:
+            continue
+        gval = float(global_best.get(p["name"], p["initial"]))
+        vals = dict(zone_values[p["name"]])
+        vals[0] = wq_zones.inherit_value(zones, zone_values[p["name"]], gval, inherit)
+        classes = {str(z): [v, v] for z, v in vals.items()}
+        for s in _zone_subparams_of(p, classes, gval, _table(p),
+                                    reaches if coupled else None,
+                                    _row_zoned(p, scale_rows), pinned):
+            s["value"] = float(vals[int(s["subparam_key"])])
+            out.append(s)
+    for p in params:
+        if p["name"] not in zone_values or _row_zoned(p, scale_rows):
+            out.append({**p, "value": float(global_best.get(p["name"], p["initial"]))})
+    return out
+
+
 def _observed_load_start(obs_csv: str, station: int, species: str, period,
                          global_months: Dict[int, float], beta: Optional[float]) -> Optional[Dict[int, float]]:
     """Starting monthly load multipliers of a zone that follow the observed
@@ -379,32 +492,8 @@ def _run_cascade(**call) -> Dict[str, Any]:
             logger.info("Cascade: zone maps use the cell mapping of %s", pinned_mapping)
 
     def _zone_subparams(p, classes: Dict[str, List[float]], default: float) -> List[Dict[str, Any]]:
-        """One sub-parameter per zone in ``classes`` ({zone: [lo, hi]}), each
-        tagged with its parent (``regionalize_of`` or ``zone_of``) and its zone
-        (``subparam_key``). Rates and the load scale become per-cell maps on the
-        zone tables; load-shape parameters become row multipliers of the zone."""
-        if _row_zoned(p, _scale_rows):
-            path = dict(p.get("path") or {})
-            subs = []
-            for z, (lo, hi) in classes.items():
-                s = {k: v for k, v in p.items() if k not in ("value",)}
-                s.update({
-                    "name": f"{p['name']}@{z}",
-                    "path": {**path, "zone": int(z), "zone_table": _table_for(p),
-                             "zone_table_river": _river_table_for(p)},
-                    "bounds": (float(lo), float(hi)),
-                    "initial": float(default),
-                    "zone_of": p["name"],
-                    "subparam_key": str(z),
-                    "description": f"{p.get('description', p['name'])} · zone {z}",
-                })
-                subs.append(s)
-            return subs
-        spec = _zone_spec(p, classes, default, _table_for(p), _river_table_for(p))
-        if pinned_mapping:
-            spec["mapping_source"] = pinned_mapping
-        subs = _ep.apply_regionalize_to_params([dict(p)], {p["name"]: spec})
-        return [s for s in subs if s.get("regionalize_group")]
+        return _zone_subparams_of(p, classes, default, _table_for(p), _river_table_for(p),
+                                  _row_zoned(p, _scale_rows), pinned_mapping)
 
     def _parent_of(s) -> str:
         return s.get("regionalize_of") or s.get("zone_of")

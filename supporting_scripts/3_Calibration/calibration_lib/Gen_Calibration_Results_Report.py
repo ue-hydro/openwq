@@ -3530,11 +3530,16 @@ def _build_config_run_block(results, model_config, settings, output_dir, best_di
     tpl = model_config.get("_model_config_path", "") or ""
     if not tpl or not os.path.isfile(tpl) or not output_dir:
         return ""
-    run_script = os.path.join(str(output_dir), f"{settings.get('report_stem') or ''}_run.py") \
+    # A sub-basin cascade is reported from its stage folders, but the
+    # calibrated model is the whole cascade (global values + every zone's):
+    # its folder, its run script and its combined values, not the last stage's.
+    _casc = _ccfg.cascade_root(output_dir)
+    cal_dir = _casc or str(output_dir)
+    run_script = os.path.join(cal_dir, f"{settings.get('report_stem') or ''}_run.py") \
         if settings.get("report_stem") else ""
     if not run_script or not os.path.isfile(run_script):
-        cands = sorted(glob.glob(os.path.join(str(output_dir), "*_run.py")))
-        run_script = cands[0] if cands else os.path.join(str(output_dir), "<calibration>_run.py")
+        cands = sorted(glob.glob(os.path.join(cal_dir, "*_run.py")))
+        run_script = cands[0] if cands else os.path.join(cal_dir, "<calibration>_run.py")
     pdefs = []
     try:
         pdefs = json.load(open(os.path.join(str(output_dir), "results", "parameter_definitions.json")))
@@ -3542,10 +3547,19 @@ def _build_config_run_block(results, model_config, settings, output_dir, best_di
         pass
     best_eval = os.path.basename(best_dir) if best_dir else None
     _bo = results.get("best_objective")
+    _best_params = results.get("best_params") or {}
+    if _casc:
+        try:
+            _best_params, _cpdefs, best_eval = _ccfg.cascade_best(_casc)
+            pdefs = _cpdefs or pdefs
+            _bo = None
+        except Exception as _e:
+            logger.warning(f"config_run block: cascade values not read ({_e})")
+            return ""
     try:
         text, path = _ccfg.build_config_run_text(
-            tpl, str(output_dir), run_script, model_config,
-            best_params=results.get("best_params") or {}, parameter_definitions=pdefs,
+            tpl, cal_dir, run_script, model_config,
+            best_params=_best_params, parameter_definitions=pdefs,
             best_eval=best_eval, best_objective=_bo,
             objective_name=str(settings.get("objective_function") or ""))
     except Exception as _e:
@@ -3567,7 +3581,7 @@ def _build_config_run_block(results, model_config, settings, output_dir, best_di
         'Your model-config template regenerates the <em>default</em> parameter values; this file is '
         'that same template plus a block that generates the inputs for the <strong>full model '
         'period</strong> and applies the <strong>calibrated best values and ML layers</strong> '
-        f'(best evaluation <code>{html_lib.escape(str(best_eval or "?"))}</code>) to them '
+        f'({"" if _casc else "best evaluation "}<code>{html_lib.escape(str(best_eval or "?"))}</code>) to them '
         f'&mdash; the calibrated model as a normal template, written to '
         f'<code>{html_lib.escape(cal_dir_out)}</code>. Run it like any model config (its config '
         'report gives the run / output-report snippets) and use it as the base of '
@@ -6478,16 +6492,16 @@ def _build_observation_map_section(
     except ImportError as e:
         logger.warning(f"Observation map: shared spatial_matching missing — {e}")
         return ""
-    s2f, primary = sm.match_stations(
-        station_locations,
-        hostmodel=hostmodel,
-        river_geojson=river_gj,
-        basin_geojson=basin_gj,
-        river_mapping_key=spatial.get("river_network_mapping_key") or "SegId",
-        basin_mapping_key=spatial.get("basin_mapping_key") or "HRU_ID",
-        log=lambda *a, **kw: None,
-        **({'target': _coupled_target} if _coupled_target else {}),
-    )
+    # same placement as the calibration's observation file
+    # (observation_station_placement in the model config)
+    try:
+        s2f, primary = _ci.match_observation_stations(
+            model_config, station_locations, river_gj, basin_gj, sm,
+            log=lambda *a, **kw: None,
+            match_kwargs=({'target': _coupled_target} if _coupled_target else {}))
+    except Exception as e:
+        logger.warning(f"Observation map: station placement failed — {e}")
+        return ""
 
     # ── Per-station performance summary ─────────────────────────────
     # Build station_stats[sid] = {

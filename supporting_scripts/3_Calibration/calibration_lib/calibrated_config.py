@@ -69,6 +69,51 @@ def calibrated_dir_for(model_config: Dict[str, Any]) -> str:
     return base + "_calibrated"
 
 
+def cascade_root(path) -> Optional[str]:
+    """The top folder of a sub-basin cascade when ``path`` is that folder or
+    one of its ``stage_NN_*`` folders, else ``None``. A cascade keeps its
+    values in ``<top>/wq_zones/cascade_summary.json``; each stage folder holds
+    only that stage's own search."""
+    p = Path(str(path))
+    if (p / "wq_zones" / "cascade_summary.json").is_file():
+        return str(p)
+    if re.match(r"stage_\d\d_", p.name) and (p.parent / "wq_zones" / "cascade_summary.json").is_file():
+        return str(p.parent)
+    return None
+
+
+def cascade_best(root: str) -> Tuple[Dict[str, float], List[Dict[str, Any]], str]:
+    """``(values, parameter definitions of the global stage, label)`` of a
+    cascade: the global-stage values plus one ``<parameter>@zone<N>`` value per
+    zone (``results/best_parameters_cascade.json`` once the cascade is
+    complete, the summary before that)."""
+    root_p = Path(root)
+    with open(root_p / "wq_zones" / "cascade_summary.json") as f:
+        summary = json.load(f)
+    stages = summary.get("stages") or []
+    best: Dict[str, float] = {}
+    try:
+        with open(root_p / "results" / "best_parameters_cascade.json") as f:
+            best = {k: float(v) for k, v in json.load(f).items()}
+    except (OSError, ValueError):
+        best = {k: float(v) for k, v in ((stages[0].get("best") if stages else None) or {}).items()}
+        for name, d in (summary.get("zone_values") or {}).items():
+            for z, v in (d or {}).items():
+                best[f"{name}@zone{z}"] = float(v)
+    pdefs: List[Dict[str, Any]] = []
+    try:
+        with open(root_p / "stage_00_global" / "results" / "parameter_definitions.json") as f:
+            pdefs = json.load(f)
+    except (OSError, ValueError):
+        pass
+    n_levels = sum(1 for s in stages if str(s.get("level")) not in ("0", "polish"))
+    label = (f"sub-basin cascade, {len(stages)} stages (global + {n_levels} level"
+             f"{'s' if n_levels != 1 else ''}"
+             + (" + polish" if any(str(s.get("level")) == "polish" for s in stages) else "")
+             + f"), {len(summary.get('zones') or [])} zones")
+    return best, pdefs, label
+
+
 def build_config_run_text(template_path: str, calibration_dir: str, run_script_path: str,
                           model_config: Dict[str, Any], best_params: Optional[Dict[str, float]] = None,
                           parameter_definitions: Optional[List[Dict[str, Any]]] = None,
@@ -108,7 +153,8 @@ def build_config_run_text(template_path: str, calibration_dir: str, run_script_p
         "# ╚" + "═" * 72 + "╝",
         f"#  Saved {stamp}. Base template: {os.path.basename(template_path)}",
         f"#  Calibration: {calibration_dir}",
-        (f"#  Best evaluation: {best_eval}" + (f"  ({objective_name} = {best_objective})" if best_objective is not None else ""))
+        (f"#  {'Calibrated values' if str(best_eval).startswith('sub-basin cascade') else 'Best evaluation'}: {best_eval}"
+         + (f"  ({objective_name} = {best_objective})" if best_objective is not None else ""))
         if best_eval else "#  Best evaluation: (see results/best_parameters.json)",
         "#",
         "#  Running this file generates the inputs for the FULL model period in the",
@@ -159,18 +205,49 @@ def apply_calibrated_best(dir2save: str, calibration_dir: str, run_script: str,
     from .parameter_handler import ParameterHandler
     calibration_dir = os.path.abspath(calibration_dir)
     dir2save = os.path.abspath(dir2save)
-    bp = os.path.join(calibration_dir, "results", "best_parameters.json")
-    if not os.path.isfile(bp):
-        raise FileNotFoundError(f"no calibrated values found: {bp} (has the calibration finished?)")
-    best = json.load(open(bp))
     if not os.path.isfile(run_script):
         raise FileNotFoundError(f"calibration run script not found: {run_script}")
     cal = _load_run_script(run_script)
     params = list(getattr(cal, "calibration_parameters", []) or [])
-    values = np.array([float(best.get(p["name"], p.get("initial", 0.0))) for p in params], dtype=float)
-    n_hit = sum(1 for p in params if p["name"] in best)
     cfg = dict(model_config or {})
     cfg.setdefault("dir2save_input_files", dir2save)
+    # A sub-basin cascade: results/best_parameters.json holds the LAST stage's
+    # own values only. The calibrated model is the whole cascade: the global
+    # values plus every zone's values, applied as the stages apply them.
+    cascade_info = None
+    _croot = cascade_root(calibration_dir)
+    if _croot:
+        from . import cascade as _cas
+        _host_cfg = cfg
+        if not _host_cfg.get("hostmodel"):
+            try:
+                from . import config_integration as _ci
+                _host_cfg = {**_ci.load_model_config(getattr(cal, "model_config_path")), **cfg}
+            except Exception as _e:
+                logger.warning(f"cascade: host model not read from the model config ({_e})")
+        _final = _cas.final_parameter_set(_croot, params, getattr(cal, "cascade", None),
+                                          model_config=_host_cfg)
+        if not _final:
+            raise FileNotFoundError(f"no cascade values found under {_croot}/wq_zones "
+                                    "(has the global stage finished?)")
+        calibration_dir = _croot
+        params = _final
+        values = np.array([float(p["value"]) for p in params], dtype=float)
+        n_hit = len(params)
+        bp = os.path.join(_croot, "wq_zones", "cascade_summary.json")
+        _zp = sorted({str(p["zone_of"]) for p in params if p.get("zone_of")})
+        cascade_info = {"zone_parameters": _zp,
+                        "n_zone_values": sum(1 for p in params if p.get("zone_of")),
+                        "n_global_values": sum(1 for p in params if not p.get("zone_of"))}
+        logger.info("Cascade: %d zone values (%s) + %d global values", cascade_info["n_zone_values"],
+                    ", ".join(_zp), cascade_info["n_global_values"])
+    else:
+        bp = os.path.join(calibration_dir, "results", "best_parameters.json")
+        if not os.path.isfile(bp):
+            raise FileNotFoundError(f"no calibrated values found: {bp} (has the calibration finished?)")
+        best = json.load(open(bp))
+        values = np.array([float(best.get(p["name"], p.get("initial", 0.0))) for p in params], dtype=float)
+        n_hit = sum(1 for p in params if p["name"] in best)
     handler = ParameterHandler(calibration_work_dir=calibration_dir, model_config=cfg,
                                running_on_docker=True, calibration_period=None,
                                ml_closures=getattr(cal, "ml_closures", None),
@@ -190,6 +267,9 @@ def apply_calibrated_best(dir2save: str, calibration_dir: str, run_script: str,
         best_eval = os.path.basename(bd) if bd else None
     except Exception:
         pass
+    if cascade_info:
+        # the last stage's own best run and objective do not describe the cascade
+        best_eval, best_obj = None, None
     prov = {"schema": "openwq_calibrated_setup/1",
             "applied": datetime.now().isoformat(timespec="seconds"),
             "calibration_dir": calibration_dir, "run_script": os.path.abspath(run_script),
@@ -197,6 +277,7 @@ def apply_calibrated_best(dir2save: str, calibration_dir: str, run_script: str,
             "objective_function": getattr(cal, "objective_function", None),
             "n_parameters": len(params), "n_from_best": n_hit,
             "parameters": {p["name"]: float(v) for p, v in zip(params, values)},
+            "cascade": cascade_info,
             "ml_closures": bool(handler.ml_closures), "ml_runtime": bool(handler.ml_runtime),
             "mapping_json": (os.path.join(calibration_dir, "ml_attributes", "mapping.json")
                              if os.path.isfile(os.path.join(calibration_dir, "ml_attributes", "mapping.json")) else None)}
@@ -214,3 +295,71 @@ def read_calibrated_setup(dir2save: str) -> Optional[Dict[str, Any]]:
         except Exception:
             return None
     return None
+
+
+
+def write_config_run(model_template: str, calibration_dir: str, run_script: str,
+                     out_path: Optional[str] = None) -> str:
+    """Write the calibrated model config from results that are on disk: the
+    same file the results report offers to save, built from ``model_template``
+    (the model config on THIS computer), ``calibration_dir`` (the folder that
+    holds ``results/`` and, for a sub-basin cascade, ``wq_zones/``; a copy of a
+    cluster run's folders works) and the calibration ``run_script``. Returns
+    the path written (``<template>_config_run.py`` unless ``out_path``)."""
+    from . import config_integration as _ci
+    model_template = os.path.abspath(model_template)
+    calibration_dir = os.path.abspath(calibration_dir)
+    run_script = os.path.abspath(run_script)
+    for f in (model_template, run_script):
+        if not os.path.isfile(f):
+            raise FileNotFoundError(f)
+    model_config = _ci.load_model_config(model_template)
+    cal = _load_run_script(run_script)
+    croot = cascade_root(calibration_dir)
+    best_eval, best_obj = None, None
+    if croot:
+        calibration_dir = croot
+        best, pdefs, best_eval = cascade_best(croot)
+        # a copy of the results without the stage folders: the global stage's
+        # parameters are the run script's own
+        pdefs = pdefs or list(getattr(cal, "calibration_parameters", []) or [])
+    else:
+        bp = os.path.join(calibration_dir, "results", "best_parameters.json")
+        if not os.path.isfile(bp):
+            raise FileNotFoundError(f"no calibrated values found: {bp} (has the calibration finished?)")
+        best = json.load(open(bp))
+        try:
+            pdefs = json.load(open(os.path.join(calibration_dir, "results", "parameter_definitions.json")))
+        except (OSError, ValueError):
+            pdefs = list(getattr(cal, "calibration_parameters", []) or [])
+        try:
+            best_obj = json.load(open(os.path.join(
+                calibration_dir, "results", "optimization_results.json"))).get("best_objective")
+        except (OSError, ValueError):
+            pass
+    text, path = build_config_run_text(
+        model_template, calibration_dir, run_script, model_config,
+        best_params=best, parameter_definitions=pdefs, best_eval=best_eval,
+        best_objective=best_obj, objective_name=str(getattr(cal, "objective_function", "") or ""))
+    path = os.path.abspath(out_path) if out_path else path
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    return path
+
+
+if __name__ == "__main__":                           # pragma: no cover
+    import argparse
+    _ap = argparse.ArgumentParser(
+        description="Write the calibrated model config (<model config>_config_run.py) from "
+                    "calibration results on disk, e.g. a copy of a cluster run's results/ "
+                    "(and wq_zones/ for a sub-basin cascade).")
+    _ap.add_argument("--model-config", required=True, help="the model config on this computer")
+    _ap.add_argument("--calibration-dir", required=True,
+                     help="folder with results/ (and wq_zones/ for a cascade)")
+    _ap.add_argument("--run-script", required=True, help="the calibration run script (<name>_run.py)")
+    _ap.add_argument("--out", default=None, help="file to write (default: <model config>_config_run.py)")
+    _a = _ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    _p = write_config_run(_a.model_config, _a.calibration_dir, _a.run_script, _a.out)
+    print(f"Calibrated model config written: {_p}")
+    print(f"Run it to generate the calibrated inputs:  cd {os.path.dirname(_p)} && python {os.path.basename(_p)}")

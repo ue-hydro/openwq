@@ -59,7 +59,8 @@ class ObjectiveFunction:
                  zone_select=None,
                  metric_focus: str = "both",
                  coupled_river: bool = False,
-                 score_period=None):
+                 score_period=None,
+                 station_aggregation: str = "pooled"):
         """
         Initialize objective function calculator.
 
@@ -94,6 +95,18 @@ class ObjectiveFunction:
             - "yearly": Aggregate to yearly values
         aggregation_method : str
             Method for temporal aggregation: "mean", "sum", "median", "min", "max"
+        station_aggregation : str
+            How the stations are combined into the one value that is minimized:
+            - "pooled" (default): every station's samples in ONE series, one
+              metric (a better pooled fit can come from matching the spread
+              between stations while individual stations get worse)
+            - "station_median": the median of the per-station values
+            - "station_mean_bounded": 1 - mean over stations of E/(2-E), with
+              E = 1 - per-station value (KGE, NSE or the focus KGE); E/(2-E)
+              maps (-inf, 1] to (-1, 1] (Mathevet et al. 2006), so one
+              collapsed station cannot dominate but every station counts.
+              Metrics that are not an efficiency (RMSE, PBIAS) use the plain
+              mean of the per-station values.
         """
         self.observation_path = observation_path
         self.target_species = target_species
@@ -104,6 +117,15 @@ class ObjectiveFunction:
         self.no_data_flag = no_data_flag
         self.temporal_resolution = temporal_resolution
         self.aggregation_method = aggregation_method
+        valid_station_agg = ("pooled", "station_median", "station_mean_bounded")
+        if station_aggregation not in valid_station_agg:
+            raise ValueError(
+                f"Invalid station_aggregation '{station_aggregation}'. "
+                f"Valid options: {list(valid_station_agg)}")
+        self.station_aggregation = station_aggregation
+        if station_aggregation != "pooled":
+            logger.info(f"Stations combined as '{station_aggregation}' (per-station values, "
+                        f"not one pooled series)")
         # Host-aware HDF5 mapping_key: SUMMA writes `hruId`, mizuRoute
         # writes `reachID`.  Explicit `h5_mapping_key` wins; otherwise
         # we derive from `hostmodel` to match Gen_Report's convention.
@@ -409,6 +431,23 @@ class ObjectiveFunction:
                 "sim_end": (we.strftime('%Y-%m-%d %H:%M')
                             if we is not None else None)}
 
+    def _aggregate_station_objectives(self, reach_objs) -> Optional[float]:
+        """Combine the per-station objectives (lower is better) as configured by
+        ``station_aggregation``; None when there is no finite per-station value."""
+        vals = np.array([v for v in (reach_objs or {}).values()
+                         if v is not None and np.isfinite(v)], dtype=float)
+        if vals.size == 0:
+            return None
+        if self.station_aggregation == "station_median":
+            return float(np.median(vals))
+        # station_mean_bounded: efficiencies E = 1 - value through E/(2-E)
+        efficiency = (self.metric in ("KGE", "NSE")
+                      or self.metric_focus in ("phase", "magnitude"))
+        if efficiency:
+            e = 1.0 - vals
+            return float(1.0 - np.mean(e / (2.0 - e)))
+        return float(np.mean(vals))
+
     def _metric_value(self, obs_vals: np.ndarray, sim_vals: np.ndarray) -> float:
         """The objective (lower is better) of one obs/sim pair set with the
         configured metric and focus."""
@@ -552,6 +591,20 @@ class ObjectiveFunction:
         ) / total_weight
 
         logger.debug(f"Objective: {weighted_obj:.6f} (species objectives: {objectives})")
+
+        # Stations combined per station instead of as one pooled series (setup
+        # report "Combine stations"): the per-station values computed above.
+        # The pooled value is kept for the reports either way.
+        self._last_pooled_objective = weighted_obj
+        if self.station_aggregation != "pooled":
+            _agg = self._aggregate_station_objectives(self._last_reach_objectives)
+            if _agg is None:
+                logger.warning(f"station_aggregation '{self.station_aggregation}': no per-station "
+                               f"value - the pooled objective is used for this evaluation")
+            else:
+                logger.debug(f"Objective ({self.station_aggregation}, {len(self._last_reach_objectives)} "
+                             f"stations): {_agg:.6f} (pooled {weighted_obj:.6f})")
+                weighted_obj = _agg
 
         # Track the BEST evaluation's matched + simulated series so the report
         # shows the actual best fit — not merely the most recent evaluation
