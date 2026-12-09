@@ -943,7 +943,14 @@ void OpenWQ_extwatflux_ss::UpdateAllElemTimeIncremts(
         unsigned int increm1 = 0, increm2 = 0, increm3 = 0;
         unsigned int increm4 = 0, increm5 = 0, increm6 = 0;
 
-        // Compute initial increments based on simulation time
+        // Compute initial increments based on simulation time.
+        // A row with year "all" recurs every year: its other fields are compared
+        // with the simulation time as if the row were dated in the simulation
+        // year, so a later month's row starts on day 1 of that month (and not on
+        // the run's start day of month, as before 9 Dec 2026).
+        const bool sameYear_flag = all_YYYY_flag || (YYYY_json == YYYY);
+        if (all_YYYY_flag) increm1 = YYYY - YYYY_json;
+
         if (!all_YYYY_flag && (YYYY_json > YYYY)){
             if (all_SEC_flag) increm6 = 1;
             if (all_MIN_flag) increm5 = 1;
@@ -951,28 +958,28 @@ void OpenWQ_extwatflux_ss::UpdateAllElemTimeIncremts(
             if (all_DD_flag)  increm3 = 2;
             if (all_MM_flag)  increm2 = 2;
         }
-        else if (!all_YYYY_flag && (YYYY_json == YYYY) &&
+        else if (sameYear_flag &&
                  !all_MM_flag && (MM_json > MM)){
             if (all_SEC_flag) increm6 = 1;
             if (all_MIN_flag) increm5 = 1;
             if (all_HH_flag)  increm4 = 1;
             if (all_DD_flag)  increm3 = 2;
         }
-        else if (!all_YYYY_flag && (YYYY_json == YYYY) &&
+        else if (sameYear_flag &&
                  !all_MM_flag && (MM_json == MM) &&
                  !all_DD_flag && (DD_json > DD)){
             if (all_SEC_flag) increm6 = 1;
             if (all_MIN_flag) increm5 = 1;
             if (all_HH_flag)  increm4 = 1;
         }
-        else if (!all_YYYY_flag && (YYYY_json == YYYY) &&
+        else if (sameYear_flag &&
                  !all_MM_flag && (MM_json == MM) &&
                  !all_DD_flag && (DD_json == DD) &&
                  !all_HH_flag && (HH_json > HH)){
             if (all_SEC_flag) increm6 = 1;
             if (all_MIN_flag) increm5 = 1;
         }
-        else if (!all_YYYY_flag && (YYYY_json == YYYY) &&
+        else if (sameYear_flag &&
                  !all_MM_flag && (MM_json == MM) &&
                  !all_DD_flag && (DD_json == DD) &&
                  !all_HH_flag && (HH_json == HH) &&
