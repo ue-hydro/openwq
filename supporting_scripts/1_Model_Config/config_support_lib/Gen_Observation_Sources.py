@@ -439,29 +439,66 @@ def _clip_bbox(df, lat_col, lon_col, bbox):
 # ─────────────────────────────────────────────────────────────────────────────
 #  Adapters — each returns a harmonized DataFrame
 # ─────────────────────────────────────────────────────────────────────────────
-def _download_cached(url: str, dest: Path) -> Optional[Path]:
-    """Download `url` to `dest` (cached). Returns None on failure."""
-    if dest.exists() and dest.stat().st_size > 0:
-        print(f"  Using cached file: {dest}")
-        return dest
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    print(f"  Downloading {url}\n    -> {dest}")
+def _complete_file(path: Path) -> bool:
+    """A cached download is usable: not empty, and a zip archive is whole (its
+    directory reads and every member's CRC checks). A transfer cut off half way
+    leaves a file that is neither, and the source would then be read silently
+    with part or none of its data."""
     try:
-        # Browser-like UA + streaming: some hosts (e.g. Zenodo) 403 the default
-        # Python agent, and streaming avoids loading big files fully into RAM.
-        req = urllib.request.Request(url, headers={
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                          "AppleWebKit/537.36"})
-        with urllib.request.urlopen(req, timeout=300) as r, open(dest, "wb") as fh:  # noqa: S310
-            shutil.copyfileobj(r, fh)
-        return dest
-    except Exception as exc:
-        print(f"  WARNING: download failed ({exc}). Skipping this source.")
+        if not path.exists() or path.stat().st_size == 0:
+            return False
+        if str(path).lower().endswith(".zip"):
+            import zipfile
+            if not zipfile.is_zipfile(path):
+                return False
+            with zipfile.ZipFile(path) as zf:
+                return zf.testzip() is None
+        return True
+    except Exception:
+        return False
+
+
+def _download_cached(url: str, dest: Path, attempts: int = 3) -> Optional[Path]:
+    """Download `url` to `dest` (cached). Returns None on failure. A cached or
+    downloaded file that is incomplete (see _complete_file) is deleted and
+    downloaded again; the download goes to a temporary name first, so another
+    run never reads a file that is still being written."""
+    if dest.exists():
+        if _complete_file(dest):
+            print(f"  Using cached file: {dest}")
+            return dest
+        print(f"  Cached file is incomplete, downloading it again: {dest}")
         try:
             dest.unlink()
         except OSError:
             pass
-        return None
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + f".part{os.getpid()}")
+    for attempt in range(1, int(attempts) + 1):
+        print(f"  Downloading {url}\n    -> {dest}" + (f"  (attempt {attempt})" if attempt > 1 else ""))
+        try:
+            # Browser-like UA + streaming: some hosts (e.g. Zenodo) 403 the default
+            # Python agent, and streaming avoids loading big files fully into RAM.
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                              "AppleWebKit/537.36"})
+            with urllib.request.urlopen(req, timeout=300) as r, open(tmp, "wb") as fh:  # noqa: S310
+                expected = r.headers.get("Content-Length")
+                shutil.copyfileobj(r, fh)
+            if expected and tmp.stat().st_size != int(expected):
+                raise IOError(f"received {tmp.stat().st_size} of {expected} bytes")
+            if not _complete_file(tmp):
+                raise IOError("the downloaded file is incomplete or damaged")
+            os.replace(tmp, dest)
+            return dest
+        except Exception as exc:
+            print(f"  WARNING: download failed ({exc}).")
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    print("  WARNING: giving up on this source.")
+    return None
 
 
 def _read_table(path: Path, sep: str, member: str = None,
