@@ -40,9 +40,11 @@ Both support:
   for the separable variant) has improved by less than ``convergence_tol`` over
   the last ``convergence_window`` completed evaluations;
 * a time limit - no new evaluation is started when it would not finish before
-  ``deadline`` (epoch seconds; estimated from the runs done so far), so a batch
-  job does not kill runs half-way; the result is flagged ``stopped_for_time``
-  and a ``--resume`` continues;
+  ``deadline`` (epoch seconds; estimated from the runs done so far, starting from
+  ``prior_durations``, the run times measured earlier in the same calibration, so
+  the first runs of a new cascade stage are not started late in a job when they
+  cannot finish), so a batch job does not kill runs half-way; the result is
+  flagged ``stopped_for_time`` and a ``--resume`` continues;
 * a resumed search - ``schedule_offset`` continues the perturbation-radius
   schedule where the previous job left it, and ``prior`` evaluations seed the
   best point(s) and the convergence trace.
@@ -79,10 +81,15 @@ class _RunClock:
     """Wall-clock of the evaluations, to decide whether one more fits before
     the deadline."""
 
-    def __init__(self, deadline: Optional[float], margin: float = 1.10):
+    def __init__(self, deadline: Optional[float], margin: float = 1.10,
+                 prior_durations: Optional[Sequence[float]] = None):
         self.deadline = float(deadline) if deadline else None
         self.margin = float(margin)
-        self.durations: List[float] = []
+        # run times measured earlier in the same calibration (earlier cascade
+        # stages, earlier jobs of this stage): without them a new stage would
+        # start its first runs however little time the job has left
+        self.durations: List[float] = [float(d) for d in (prior_durations or [])
+                                       if d is not None and np.isfinite(d) and float(d) > 0]
 
     def fits(self) -> bool:
         if not self.deadline:
@@ -114,7 +121,8 @@ class SharedParallelDDS:
                  convergence_tol: Optional[float] = None,
                  convergence_window: Optional[int] = None,
                  deadline: Optional[float] = None,
-                 schedule_offset: int = 0):
+                 schedule_offset: int = 0,
+                 prior_durations: Optional[Sequence[float]] = None):
         self.n_params = int(n_params)
         self.bounds = np.array(bounds, dtype=float)
         self.param_names = list(param_names)
@@ -127,7 +135,7 @@ class SharedParallelDDS:
         self.n_random_starts = max(0, min(int(n_random_starts), self.max_evals - 1))
         self.tol = (float(convergence_tol) if convergence_tol not in (None, "", 0) else None)
         self.window = int(convergence_window or 2 * self.n_workers)
-        self.clock = _RunClock(deadline)
+        self.clock = _RunClock(deadline, prior_durations=prior_durations)
         self.offset = max(0, int(schedule_offset or 0))
         self.engine = DDS(self.n_params, bounds, self.param_names,
                           max_evals=self.max_evals, r=r, seed=seed)
@@ -271,7 +279,8 @@ class SeparableParallelDDS:
                  convergence_tol: Optional[float] = None,
                  convergence_window: Optional[int] = None,
                  deadline: Optional[float] = None,
-                 schedule_offset: int = 0):
+                 schedule_offset: int = 0,
+                 prior_durations: Optional[Sequence[float]] = None):
         self.n_params = int(n_params)
         self.bounds = np.array(bounds, dtype=float)
         self.param_names = list(param_names)
@@ -288,7 +297,7 @@ class SeparableParallelDDS:
         self.n_workers = max(1, int(n_workers))
         self.tol = (float(convergence_tol) if convergence_tol not in (None, "", 0) else None)
         self.window = int(convergence_window or 2 * self.n_workers)
-        self.clock = _RunClock(deadline)
+        self.clock = _RunClock(deadline, prior_durations=prior_durations)
         self.offset = max(0, int(schedule_offset or 0))
         self.engine = DDS(self.n_params, bounds, self.param_names,
                           max_evals=self.max_evals, r=r, seed=seed)

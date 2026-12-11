@@ -1814,10 +1814,15 @@ def run_calibration(
             logger.warning("early_stop_patience applies to sequential DDS only - PDDS uses "
                            "convergence_tol / convergence_window instead")
         _deadline = (_job_deadline() if kwargs.get("stop_before_job_end", True) else None)
+        _run_times = _measured_run_times(work_dir) if _deadline else []
         if _deadline:
             logger.info("PDDS: no evaluation is started that would not finish before %s "
                         "(job time limit minus the reserve for the end-of-stage work)",
                         time.strftime("%Y-%m-%d %H:%M", time.localtime(_deadline)))
+            if _run_times:
+                logger.info("PDDS: the run-time estimate starts from %d run(s) measured earlier "
+                            "in this calibration (median %.1f h)", len(_run_times),
+                            float(np.median(_run_times)) / 3600.0)
         _prior = [h for h in (_reconstruct_history_from_evals(work_dir) if start_eval > 0 else [])
                   if int(h["eval_id"]) < int(start_eval)]
 
@@ -1859,7 +1864,8 @@ def run_calibration(
                 seed=random_seed,
                 convergence_tol=kwargs.get("convergence_tol"),
                 convergence_window=kwargs.get("convergence_window"),
-                deadline=_deadline, schedule_offset=start_eval)
+                deadline=_deadline, schedule_offset=start_eval,
+                prior_durations=_run_times)
 
             def _sep_objective(point_opt, eval_num, worker):
                 f = chain_objective(point_opt, eval_num, worker)
@@ -1880,7 +1886,8 @@ def run_calibration(
                 n_random_starts=(0 if _prior else None),
                 convergence_tol=kwargs.get("convergence_tol"),
                 convergence_window=kwargs.get("convergence_window"),
-                deadline=_deadline, schedule_offset=start_eval)
+                deadline=_deadline, schedule_offset=start_eval,
+                prior_durations=_run_times)
             result = optimizer.optimize_async(
                 chain_objective, initial_point=initial_opt,
                 callback=checkpoint_callback,
@@ -2438,6 +2445,36 @@ def _prune_eval_outputs(work_dir, keep: int) -> int:
 # Failure penalty an evaluation gets when it cannot be scored (must match
 # objective_functions._FAIL value of 1e10).
 _REPORT_PENALTY = 1e10
+
+
+def _measured_run_times(work_dir) -> List[float]:
+    """Model run times (seconds) already measured in this calibration: the
+    successful runs of this folder (earlier jobs of the same search) and, for a
+    sub-basin cascade stage, of the other stage folders next to it (stage_*).
+    They seed the job time-limit check, so a stage that starts late in a job
+    does not start runs that cannot finish before the job's limit."""
+    work_dir = Path(work_dir)
+    dirs = [work_dir]
+    if work_dir.name.startswith("stage_"):
+        dirs += [d for d in sorted(work_dir.parent.glob("stage_*"))
+                 if d.is_dir() and d != work_dir]
+    out: List[float] = []
+    for d in dirs:
+        for f in (d / "evaluations").glob("eval_*/runtime.txt"):
+            rt, ok = None, True
+            try:
+                for ln in open(f):
+                    if ln.startswith("runtime_seconds:"):
+                        rt = float(ln.split(":", 1)[1])
+                    elif ln.startswith("success:"):
+                        ok = ln.split(":", 1)[1].strip() == "True"
+                    elif ln.startswith("exit_code:"):
+                        ok = ok and ln.split(":", 1)[1].strip() == "0"
+            except Exception:
+                continue
+            if ok and rt and rt > 0:
+                out.append(rt)
+    return out
 
 
 def _reconstruct_history_from_evals(work_dir):

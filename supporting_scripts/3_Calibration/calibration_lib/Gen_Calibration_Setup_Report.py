@@ -7097,7 +7097,9 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     L.push('# A follow-up job that this job submits itself (sbatch --export=ALL) inherits');
     L.push('# VIRTUAL_ENV but not a working PATH (the module load above puts its own');
     L.push('# python first), so the venv is activated again when VIRTUAL_ENV is this venv.');
-    L.push('if [ -z "${CONDA_PREFIX:-}" ] && [ -f "$HPC_BASE/calib_venv/bin/activate" ] && { [ -z "${VIRTUAL_ENV:-}" ] || [ "${VIRTUAL_ENV:-}" = "$HPC_BASE/calib_venv" ]; }; then');
+    L.push('# The two are compared as real folders: a venv reached through a symbolic link');
+    L.push('# or another path (its activate script holds the path it was built at) counts.');
+    L.push('if [ -z "${CONDA_PREFIX:-}" ] && [ -f "$HPC_BASE/calib_venv/bin/activate" ] && { [ -z "${VIRTUAL_ENV:-}" ] || [ "$(cd "${VIRTUAL_ENV:-}" 2>/dev/null && pwd -P)" = "$(cd "$HPC_BASE/calib_venv" 2>/dev/null && pwd -P)" ]; }; then');
     L.push('  echo "Activating calibration venv: $HPC_BASE/calib_venv"');
     L.push('  source "$HPC_BASE/calib_venv/bin/activate"');
     L.push('fi');
