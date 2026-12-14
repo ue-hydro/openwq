@@ -656,9 +656,52 @@ After calibration completes, results are saved to ``results/``:
 * ``calibration_history.json`` - All evaluated parameter sets and objectives
 * ``parameter_definitions.json`` - Parameter metadata, bounds, and transforms
 * ``matched_data.csv`` - Observation-model matched data pairs per species
+  (``reach_id, species, observed, simulated, datetime``; with ``save_discharge=True``
+  also ``discharge_m3s``, see below)
 * ``calibration_report.html`` - **Interactive HTML report** (per-variant)
 * ``basin_report.html`` - **Per-basin multi-variant report** (auto-generated)
 * ``sensitivity_results.json`` - Sensitivity analysis results (if run)
+
+Simulated discharge (``discharge_m3s``)
+"""""""""""""""""""""""""""""""""""""""
+
+With ``save_discharge = True`` (setup report, Execution tab: *Save the simulated
+discharge with the results*, on by default in new run scripts) the calibration adds the
+column ``discharge_m3s`` to ``matched_data.csv``, ``validation_matched_data.csv``,
+``simulated_data.csv`` and ``validation_simulated_data.csv``: the host model's simulated
+discharge, in **m³/s**, at the reach / cell / HRU and time of each row, for a
+concentration-discharge (C-Q) diagnostic. ``results/discharge_source.json`` records where
+it was read and how it was matched. It never enters the objective, and the other columns
+are unchanged; files without the column are read as before ("no discharge").
+
+* **LISFLOOD**: the coupling recording that every evaluation replays,
+  ``F_CH_DOWN / dtsec`` of ``<OpenWQRecordDir>/step_NNNNN.npz`` (channel outflow of the
+  cell, mean of the step; identical to LISFLOOD's own discharge output), at the step date.
+* **mizuRoute** (incl. CSLM): the routed runoff of the first ``<route_opt>`` method in
+  ``<output_dir>/<case_name>.h.*.nc``, per ``reachID``, from the evaluation's own run.
+* **SUMMA with internally coupled mizuRoute**, river targets: ``Q_reach`` per ``segId``
+  in the evaluation's SUMMA output (needs ``write_Qreach = true`` in the mizuRoute TOML).
+* **SUMMA**, HRU targets: ``averageRoutedRunoff`` × GRU area (``HRUarea``), i.e. the
+  runoff leaving the target's own GRU (not routed through upstream units).
+* **Model chain**: the discharge of the last (scored) model.
+
+Pairs get the discharge aggregated like the concentrations: with
+``temporal_resolution = "daily"`` (default) the ``aggregation_method`` (mean) of the
+discharge over the pair's day; with ``"native"`` the value at the nearest host time
+(within one day). The simulated series get the value at the same time stamp.
+
+For calibrations that ran without it, a read-only helper adds the column to an existing
+work or results folder (every ``results/`` below it, cascade stages included). It reads
+the host output only and checks that the other columns stay byte-identical:
+
+.. code-block:: bash
+
+   cd supporting_scripts/3_Calibration
+   python -m calibration_lib.discharge <calibration_work_dir> \
+       [--model-config model_config.py] [--record-dir <openwq_record>] [--dry-run]
+
+openWQ does not feed back into the host's hydrology, so one host output gives the
+discharge of every evaluation (default and calibrated parameters alike).
 
 
 Interactive HTML Calibration Reports

@@ -3381,6 +3381,19 @@ def _build_interactive_execution_section(
                      "stiff kinetics, a full year per evaluation) can need "
                      "many hours.")}
         </div>
+        <div class="form-row">
+            {rh.build_form_checkbox(
+                "save_discharge",
+                "Save the simulated discharge with the results (discharge_m3s, m3/s)",
+                checked=True,
+                hint="Adds the column discharge_m3s to results/matched_data.csv, "
+                     "validation_matched_data.csv and simulated_data.csv: the host "
+                     "model's simulated discharge (m3/s) at the same reach/cell/HRU "
+                     "and time as each concentration (daily mean for daily pairs), "
+                     "for concentration-discharge (C-Q) analysis. Read from the host "
+                     "output (LISFLOOD recording, mizuRoute routed runoff, SUMMA "
+                     "Q_reach or runoff x area); never used in the objective.")}
+        </div>
     </div>
 
     <!-- Theme: HPC / Apptainer (optional) -->
@@ -5877,6 +5890,8 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     s.convergence_window = (s.convergence_tol && !isNaN(_cwin) && _cwin > 0) ? _cwin : null;
     var _sjEl = document.getElementById('stop_before_job_end');
     s.stop_before_job_end = _sjEl ? !!_sjEl.checked : true;
+    var _sqEl = document.getElementById('save_discharge');
+    s.save_discharge = _sqEl ? !!_sqEl.checked : true;
     // Container runtime: 'docker' or 'apptainer' (Singularity).
     var _crEl = document.getElementById('container_runtime');
     s.container_runtime = _crEl ? _crEl.value : 'docker';
@@ -6232,6 +6247,11 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     lines.push('# job\'s time limit (SLURM); the search stops cleanly and --resume');
     lines.push('# continues it in the next job. No effect outside a batch job.');
     lines.push('stop_before_job_end = ' + pyRepr(s.stop_before_job_end !== false));
+    lines.push('# Simulated discharge of the host model (m3/s) saved next to each');
+    lines.push('# concentration: column discharge_m3s of results/matched_data.csv,');
+    lines.push('# validation_matched_data.csv and simulated_data.csv (C-Q analysis).');
+    lines.push('# Not used in the objective.');
+    lines.push('save_discharge = ' + pyRepr(s.save_discharge !== false));
     lines.push('');
     lines.push('# Container runtime selected in the setup report:');
     lines.push('#   "docker"    — local Docker (docker compose up -d first)');
@@ -6568,6 +6588,7 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     lines.push('        convergence_tol=convergence_tol,');
     lines.push('        convergence_window=convergence_window,');
     lines.push('        stop_before_job_end=stop_before_job_end,');
+    lines.push('        save_discharge=save_discharge,');
     lines.push('        run_sensitivity_first=run_sensitivity_first,');
     lines.push('        # Workflow: "sensitivity" | "both" | "calibration".');
     lines.push('        calibration_mode=calibration_mode,');
@@ -8433,7 +8454,7 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
   // (early_stop_enabled: the DDS early-stop tick has no form-* class, so bind
   // it here so the script preview refreshes when it is toggled.)
   ['reach_ids', 'compartments', 'early_stop_enabled', 'convergence_enabled',
-   'stop_before_job_end'].forEach(function(id) {
+   'stop_before_job_end', 'save_discharge'].forEach(function(id) {
     var el = document.getElementById(id);
     if (el) {
       // 'change' covers <select multiple>; 'input' covers text fields.

@@ -2800,6 +2800,7 @@ def _build_calibrated_timeseries_section(
             (<em>final</em> when it is complete, <em>best so far</em> while it runs);
             a zone not calibrated yet is shown from the global stage.
         </p>
+        {_discharge_note_html(matched_data, output_dir)}
     </div>
     {_zone_html}
 </div>
@@ -2916,10 +2917,54 @@ def _build_calibrated_timeseries_section(
             mean the model over-predicts, below it under-predicts. Per-element
             traces are collapsed into expandable panels below each overview.
         </p>
+        {_discharge_note_html(matched_data, output_dir)}
     </div>
     {plots_html}
 </div>
 """
+
+
+def _discharge_note_html(matched_data, output_dir) -> str:
+    """One line on the ``discharge_m3s`` column (simulated discharge, m3/s) when
+    the obs/sim pairs carry it; empty otherwise (older results)."""
+    import glob as _gl
+    import os as _os
+    has = False
+    try:
+        has = "discharge_m3s" in getattr(matched_data, "columns", [])
+    except Exception:
+        has = False
+    if not has:
+        for f in ([_os.path.join(str(output_dir), "results", "matched_data.csv")]
+                  + sorted(_gl.glob(_os.path.join(str(output_dir), "stage_*", "results",
+                                                  "matched_data.csv")))):
+            try:
+                with open(f) as _fh:
+                    if "discharge_m3s" in _fh.readline().strip().split(","):
+                        has = True
+                        break
+            except Exception:
+                continue
+    if not has:
+        return ""
+    how = ""
+    try:
+        import json as _json
+        with open(_os.path.join(str(output_dir), "results", "discharge_source.json")) as _fh:
+            _src = _json.load(_fh)
+        how = " " + str(_src.get("matching") or "").replace("pairs:", "Pairs:")
+        _v = (_src.get("source") or {}).get("variable")
+        if _v:
+            how += f" Source: {_v}."
+    except Exception:
+        pass
+    return (
+        '<p style="margin:.45rem 0 0;color:var(--text2);font-size:.86rem;line-height:1.55;">'
+        '&#128167; The pairs in <code>results/matched_data.csv</code> (and the series in '
+        '<code>simulated_data.csv</code>) also carry <code>discharge_m3s</code>: the host '
+        "model's simulated discharge in <strong>m&sup3;/s</strong> at the same reach/cell/HRU "
+        'and time, for concentration&ndash;discharge (C&ndash;Q) analysis. It does not enter '
+        'the objective.' + how + '</p>')
 
 
 def _build_validation_section(output_dir, settings, model_config):

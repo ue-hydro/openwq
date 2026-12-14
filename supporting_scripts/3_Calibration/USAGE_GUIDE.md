@@ -546,7 +546,7 @@ results/
 ├── best_parameters.json         # Optimal parameter values
 ├── calibration_history.json     # All evaluations
 ├── parameter_definitions.json   # Parameter metadata & bounds
-├── matched_data.csv             # Observation-model matched pairs
+├── matched_data.csv             # Observation-model matched pairs (+ discharge_m3s, m3/s, with save_discharge)
 ├── calibration_report.html      # Interactive HTML report (per-variant)
 ├── sensitivity_results.json     # Sensitivity analysis (if run)
 └── performance_plots/           # Time series & scatter plots

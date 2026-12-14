@@ -811,6 +811,32 @@ def run_calibration(
         station_aggregation=station_aggregation,
     )
 
+    # Simulated discharge of the host model (column discharge_m3s, m3/s) next
+    # to the obs/sim pairs and the simulated series, for a concentration-
+    # discharge (C-Q) diagnostic. Added only when the tables are written (end of
+    # run / stage, validation, reports); never used by the objective.
+    _save_q = bool(kwargs.get("save_discharge", False))
+    _discharge = None
+    if _save_q and model_config is not None:
+        try:
+            from .discharge import DischargeAttacher
+            _discharge = DischargeAttacher(
+                model_config, work_dir=work_dir,
+                temporal_resolution=temporal_resolution,
+                aggregation_method=aggregation_method,
+                compartments=calibration_targets.get("compartments"),
+                command_template=command_template,
+                docker_paths=(getattr(model_runner, "docker_host_path", None),
+                              getattr(model_runner, "docker_container_path", None)))
+            _qs = _discharge.source()
+            if _qs.get("kind"):
+                logger.info(f"Discharge (discharge_m3s): {_qs['kind']} in {_qs.get('path')}")
+                # tells later report rebuilds (other processes) where it is
+                _discharge.write_source(work_dir / "results")
+        except Exception as _e:
+            logger.warning(f"save_discharge: discharge not set up ({_e})")
+            _discharge = None
+
     checkpoint_mgr = CheckpointManager(work_dir / "checkpoints")
 
     # Extract parameter info
@@ -1080,10 +1106,14 @@ def run_calibration(
                 "metric_focus": kwargs.get("metric_focus", "both"),
                 "calibration_period": kwargs.get("calibration_period"),   # scored window (report rebuilds skip the spin-up)
             }
+            if _save_q:
+                _cs["save_discharge"] = True
             try:
                 _md = obj_func.get_matched_data()
             except Exception:
                 _md = None
+            if _discharge is not None and not in_progress:
+                _md = _discharge.matched(_md)
             # Persist matched data so a separate `--report` process can render
             # the performance/obs-map sections from disk mid-run.
             _results_dir = work_dir / "results"
@@ -1105,6 +1135,9 @@ def run_calibration(
                     _sd = obj_func.get_simulated_data()
                     if _sd is not None and not _sd.empty:
                         _results_dir.mkdir(parents=True, exist_ok=True)
+                        if _discharge is not None:
+                            _sd = _discharge.simulated(_sd)
+                            _discharge.write_source(_results_dir)
                         _sd.to_csv(_results_dir / "simulated_data.csv",
                                    index=False)
                 except Exception:
@@ -2090,6 +2123,15 @@ def run_calibration(
             output_path=results_dir / "parameter_correlations.png"
         )
 
+        # Evaluation whose host output gives the discharge (hosts that write
+        # it per evaluation); the hydrology is the same in every evaluation.
+        _q_ev = None
+        if _discharge is not None:
+            try:
+                _q_ev = _best_eval_dir(work_dir)
+            except Exception:
+                _q_ev = None
+
         # Generate performance plots if matched data is available
         matched_data = obj_func.get_matched_data()
         if matched_data is not None and not matched_data.empty:
@@ -2100,7 +2142,8 @@ def run_calibration(
                 temporal_resolution=temporal_resolution
             )
             # Save matched data for basin report aggregation
-            matched_data.to_csv(
+            (_discharge.matched(matched_data, _q_ev) if _discharge is not None
+             else matched_data).to_csv(
                 results_dir / "matched_data.csv", index=False)
 
         # Save the full simulated series (all objective species at the target
@@ -2109,6 +2152,9 @@ def run_calibration(
         try:
             _sim_all = obj_func.get_simulated_data()
             if _sim_all is not None and not _sim_all.empty:
+                if _discharge is not None:
+                    _sim_all = _discharge.simulated(_sim_all, _q_ev)
+                    _discharge.write_source(results_dir)
                 _sim_all.to_csv(results_dir / "simulated_data.csv", index=False)
         except Exception as _e:
             logger.debug(f"Could not persist simulated_data.csv: {_e}")
@@ -2138,7 +2184,7 @@ def run_calibration(
                         param_names=param_names,
                         calibration_parameters=calibration_parameters,
                         param_handler=param_handler, model_runner=model_runner,
-                        obj_func=obj_func)
+                        obj_func=obj_func, discharge=_discharge)
                 except Exception as _e:
                     logger.warning(f"Validation re-run skipped: {_e}")
 
@@ -2325,6 +2371,8 @@ def run_calibration(
         "metric_focus": kwargs.get("metric_focus", "both"),
         "calibration_period": kwargs.get("calibration_period"),   # scored window (report rebuilds skip the spin-up)
     }
+    if _save_q:
+        _snap_cs["save_discharge"] = True     # the report rebuild adds discharge_m3s too
     _write_live_snapshot(results_dir, _snap_cr, _snap_cs, in_progress=False)
 
     # Optional disk saving: keep the model output (HDF5) of the best K
@@ -2752,7 +2800,7 @@ def _best_params_from_eval_dir(eval_dir, param_names):
 def _run_validation_and_combine(*, work_dir, results_dir, validation_period,
                                 best_params_real, param_names,
                                 calibration_parameters, param_handler,
-                                model_runner, obj_func):
+                                model_runner, obj_func, discharge=None):
     """Re-run the best parameters over the VALIDATION period, then write
     ``results/validation_matched_data.csv`` = calibration-best + validation
     obs/sim pairs, period-tagged, for the report's combined cal/val section.
@@ -2854,6 +2902,9 @@ def _run_validation_and_combine(*, work_dir, results_dir, validation_period,
             _vsd = _vof.get_simulated_data()
             if _vsd is not None and not _vsd.empty:
                 Path(results_dir).mkdir(parents=True, exist_ok=True)
+                if discharge is not None:
+                    # the validation run spans both periods: its output gives Q
+                    _vsd = discharge.simulated(_vsd, eval_dir)
                 _vsd.to_csv(Path(results_dir) / "validation_simulated_data.csv",
                             index=False)
                 logger.info("Wrote validation_simulated_data.csv "
@@ -2885,6 +2936,8 @@ def _run_validation_and_combine(*, work_dir, results_dir, validation_period,
         logger.warning("Validation: no matched obs/sim pairs in either period.")
         return
     combined = pd.concat(parts, ignore_index=True)
+    if discharge is not None:
+        combined = discharge.matched(combined, eval_dir)
     results_dir = Path(results_dir)
     results_dir.mkdir(parents=True, exist_ok=True)
     combined.to_csv(results_dir / "validation_matched_data.csv", index=False)
@@ -3219,6 +3272,9 @@ def regenerate_results_report(*, calibration_work_dir, model_config,
             md = _pd.read_csv(md_path)
         except Exception:
             md = None
+    # discharge_m3s: asked by the run (save_discharge) or already in the file
+    _want_q = bool(cs.get("save_discharge")) or (
+        md is not None and "discharge_m3s" in getattr(md, "columns", []))
 
     # Bulletproof best fit: rebuild matched + simulated from the GLOBAL-best
     # eval folder (ground truth across all runs/resumes), overriding the
@@ -3227,6 +3283,17 @@ def regenerate_results_report(*, calibration_work_dir, model_config,
     try:
         _bmd, _bsd, _beid = _rebuild_best_fit_from_evals(
             work_dir, cs, model_config)
+        if _bmd is not None and not _bmd.empty and _want_q and model_config:
+            try:
+                from .discharge import DischargeAttacher
+                _qa = DischargeAttacher.from_settings(model_config, work_dir, cs)
+                _qev = work_dir / "evaluations" / _beid if _beid else None
+                _bmd = _qa.matched(_bmd, _qev)
+                if _bsd is not None and not _bsd.empty:
+                    _bsd = _qa.simulated(_bsd, _qev)
+                _qa.write_source(results_dir, _qev)
+            except Exception as _qe:
+                logger.debug(f"discharge not added in the report rebuild: {_qe}")
         if _bmd is not None and not _bmd.empty:
             md = _bmd
             try:
