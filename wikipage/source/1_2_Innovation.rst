@@ -1,7 +1,7 @@
 Motivation & Innovation
 ==================================
 
-OpenWQ aims to enable a more flexible representation of local and global nuances in terrestrial biogeochemical cycling across regions, climate zones, and aquatic ecosystems through an adaptive reaction-network design. This concept was developed based on 10 years of experience with the development of hydro-biogeochemical models at ECCC's Research Branch and the University of Saskatchewan.
+OpenWQ aims to enable a more flexible representation of local and global nuances in terrestrial biogeochemical cycling across regions, climate zones, and aquatic ecosystems through configurable chemistry: user-defined kinetic reaction networks or PHREEQC equilibrium geochemistry. This concept was developed based on 10 years of experience with the development of hydro-biogeochemical models at ECCC's Research Branch and the University of Saskatchewan.
 
 OpenWQ addresses three main challenges with existing biogeochemical and water quality models:
 
