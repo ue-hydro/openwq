@@ -12,7 +12,7 @@ OpenWQ is a flexible biogeochemical modeling framework written in C++ that takes
 
 Unlike conventional water quality models that embed rigid, hard-coded biogeochemical processes alongside simplified hydrology, OpenWQ is designed as a **coupler** that integrates with existing, well-tested hydrological and hydrodynamic models. This architecture solves three major challenges:
 
-1. **No hard-coded chemistry**: Most water quality models require source code modifications to change reaction formulations. OpenWQ uses JSON-configurable reaction networks — users define arbitrary kinetic expressions without recompilation, enabling rapid hypothesis testing and model adaptation to diverse environments (permafrost, peatlands, estuaries, etc.).
+1. **No hard-coded chemistry**: Most water quality models require source code modifications to change reaction formulations. In OpenWQ the chemistry is chosen in input files — kinetic reaction networks with user-defined rate expressions in JSON (BGC-Flex), or thermodynamic equilibrium geochemistry through PHREEQC — so formulations change without recompilation, enabling rapid hypothesis testing and model adaptation to diverse environments (permafrost, peatlands, estuaries, etc.).
 
 2. **Leverages state-of-the-art hydrology**: Rather than implementing its own simplified hydrology (which often lags behind dedicated hydro-models), OpenWQ inherits water volumes, fluxes, and state variables from the host model. This means users benefit from advanced process representations (e.g., multilayer snowpack in CRHM, flexible hydrological structures in SUMMA, continental-scale routing in mizuRoute) while gaining full biogeochemical capabilities.
 
