@@ -193,6 +193,9 @@ _MODEL_SPECIES_TO_GRQA = {
     'PART_P': 'PP', 'P_PART': 'PP', 'PartP': 'PP',
     # ── PHREEQC decoupled components (see BGC_templates/PHREEQC) ──
     'Nit': 'NO3', 'Amm': 'NH4', 'Oxg': 'DO', 'Doc': 'DOC',
+    # ── PHREEQC equilibrium models (EQ-C): pH read-out component (GRQA pH). Sulfur as S, bicarbonate (Hcx) and the
+    #    major ions come from the other sources (GRQA v1.3 has no major ions; see OBS_SPECIES_ALIASES) ──
+    'Phx': 'pH', 'pH': 'pH',
     # ── HYPE model names ──
     'IN': 'DIN', 'SP': 'PO4',
     'fastN': 'DIN', 'humusN': 'TKN', 'fastP': 'PO4', 'humusP': 'DP',

@@ -730,7 +730,77 @@ GEMSTAT_FILE_CODES = {
     "Phosphorus.csv":        {"DRP": "PO4-P", "DIP": "PO4-P", "TP": "TP", "TDP": "TP"},
     "pH.csv":                {"pH": "pH"},
     "Dissolved_Gas.csv":     {"O2-Dis": "DO"},
+    # major ions and the carbonate system (mg/L; alkalinity as CaCO3, a few rows in mmol/L converted below)
+    "Calcium.csv":           {"Ca-Dis": "Ca", "Ca-Tot": "Ca"},
+    "Magnesium.csv":         {"Mg-Dis": "Mg", "Mg-Tot": "Mg"},
+    "Sodium.csv":            {"Na-Dis": "Na", "Na-Tot": "Na"},
+    "Potassium.csv":         {"K-Dis": "K", "K-Tot": "K"},
+    "Chloride.csv":          {"Cl-Dis": "Cl", "Cl-Tot": "Cl"},
+    "Sulfur.csv":            {"SO4-Dis": "SO4", "SO4-Tot": "SO4"},
+    "Bicarbonate.csv":       {"HCO3": "HCO3"},
+    "Alkalinity.csv":        {"Alk-Tot": "Alk"},
 }
+
+# Observed quantities that a model species can be compared with when the model names it differently, as
+# {model species: [(observed quantity, factor), ...]}: model value = observed value x factor. Used for the
+# PHREEQC components of an equilibrium (EQ-C) model: sulfur as S (component S, mg S/L) against sulfate (mg SO4/L);
+# a pH read-out component (DIAGNOSTICS, e.g. Phx = pH) against pH; a bicarbonate read-out component (DIAGNOSTICS,
+# e.g. Hcx = HCO3-, gfw 61.017 -> mg HCO3/L) against bicarbonate, or total alkalinity (mg/L as CaCO3, x 61.017/50.04,
+# HCO3- carries the alkalinity below pH 8.3). Applied to every source; an observed quantity is renamed only when
+# the model has no species of that name itself.
+OBS_SPECIES_ALIASES = {
+    "S":     [("SO4", 32.065 / 96.06)],
+    "SO4-S": [("SO4", 32.065 / 96.06)],
+    "Phx":   [("pH", 1.0)],
+    "Hcx":   [("HCO3", 1.0), ("Alk", 61.017 / 50.04)],
+    "HCO3":  [("Alk", 61.017 / 50.04)],
+}
+# Where a model species has several observed quantities, a station uses the FIRST one it has and drops the others
+# (no averaging of quantities measured differently): measured bicarbonate before total alkalinity. GEMStat providers
+# disagree (same-day HCO3 / alkalinity 0.61 at the Mahanadi stations, 1.17 at the Ganges ones, 1.22 expected); at the
+# Mahanadi stations the bicarbonate (median 128 mg/L) closes the charge balance of the major ions (~118 mg/L), the
+# alkalinity (as CaCO3) does not.
+
+
+def _obs_targets(species) -> List[str]:
+    """The model species plus the observed quantities their aliases read (what the adapters must fetch)."""
+    out = list(species or [])
+    for m in list(species or []):
+        for obs, _f in OBS_SPECIES_ALIASES.get(m, []):
+            if obs not in out:
+                out.append(obs)
+    return out
+
+
+def _apply_species_aliases(df: pd.DataFrame, species) -> pd.DataFrame:
+    """Rename observed quantities to the model species that read them (OBS_SPECIES_ALIASES) and convert the
+    values; observed quantities fetched only for an alias and not themselves model species are then dropped."""
+    if df is None or len(df) == 0:
+        return df
+    species = list(species or [])
+    df = df.copy()
+    if "units" in df.columns:          # alkalinity reported in mmol/L -> mg/L as CaCO3
+        mm = (df["parameter"] == "Alk") & df["units"].astype(str).str.lower().str.contains("mmol")
+        if mm.any():
+            df.loc[mm, "value"] = pd.to_numeric(df.loc[mm, "value"], errors="coerce") * 50.04
+            df.loc[mm, "units"] = "mg/l"
+    for m in species:
+        taken = set()                                   # stations that already have a higher-priority quantity
+        for obs, f in OBS_SPECIES_ALIASES.get(m, []):
+            if obs in species:
+                continue
+            sel = df["parameter"] == obs
+            if not sel.any():
+                continue
+            st = set(df.loc[sel, "station_id"].astype(str)) if "station_id" in df.columns else set()
+            if taken and "station_id" in df.columns:
+                drop = sel & df["station_id"].astype(str).isin(taken)
+                df = df[~drop]
+                sel = df["parameter"] == obs
+            df.loc[sel, "value"] = pd.to_numeric(df.loc[sel, "value"], errors="coerce") * f
+            df.loc[sel, "parameter"] = m
+            taken |= st
+    return df[df["parameter"].isin(species)] if species else df
 
 
 def _adapter_gemstat(key, ctx) -> pd.DataFrame:
@@ -950,6 +1020,9 @@ WATERBASE_LABEL_MAP = {
     "Phosphate": "PO4-P", "Orthophosphate": "PO4-P", "Total phosphorus": "TP",
     "Dissolved oxygen": "DO", "pH": "pH",
     "Dissolved organic carbon": "DOC", "Total organic carbon": "TOC",
+    # major ions (mg/L)
+    "Calcium": "Ca", "Magnesium": "Mg", "Sodium": "Na", "Potassium": "K", "Chloride": "Cl",
+    "Sulphate": "SO4", "Sulfate": "SO4",
 }
 
 
@@ -1641,7 +1714,7 @@ def extract_observations(selected, *, search_area_gdf, bbox, species,
     cache_dir = cache_dir or os.path.join(output_dir, "obs_cache")
     ctx = {
         "search_area_gdf": search_area_gdf, "bbox": bbox,
-        "species": list(species or []), "grqa_species_mapping": grqa_species_mapping,
+        "species": _obs_targets(species), "grqa_species_mapping": grqa_species_mapping,
         "years": years, "cache_dir": cache_dir, "output_dir": output_dir,
         "manual_paths": manual_paths, "buffer_m": buffer_m,
         "grqa_local_data_path": grqa_local_data_path,
@@ -1653,6 +1726,7 @@ def extract_observations(selected, *, search_area_gdf, bbox, species,
         attempted.append(("User CSV", _uc, "ok" if _uc else "no_data"))
     for key in data_sources:
         df, status = extract_one(key, ctx)
+        df = _apply_species_aliases(df, species)
         _nm = OBSERVATION_SOURCES[key]["name"].split("—")[0].strip()
         attempted.append((_nm, int(len(df)), status))
         frames.append(df)

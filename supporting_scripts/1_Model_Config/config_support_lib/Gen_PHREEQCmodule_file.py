@@ -343,6 +343,7 @@ def create_phreeqc_module_json(
         phreeqc_temperature_mapping: Optional[Dict[str, str]] = None,
         phreeqc_pressure_mapping: Optional[Dict[str, str]] = None,
         phreeqc_diagnostics: Optional[Dict[str, str]] = None,
+        phreeqc_module_options: Optional[Dict] = None,
 
 ) -> None:
     """
@@ -375,6 +376,13 @@ def create_phreeqc_module_json(
             PhreeqcRM lists it as a component); it takes no part in the chemistry and needs
             no KINETICS. The keys are written upper-cased: OpenWQ upper-cases the JSON keys
             when it reads them, and renaming mixed-case keys of a nested object lost values.
+        phreeqc_module_options: Optional dict of further module keys, written as given
+            (key upper-cased), e.g. for an equilibrium model whose major ions are
+            transported (EQ-C):
+              {"NEUTRAL_CARRIERS": True,    # mobile components move as neutral formulas
+               "RESET_WATER": True,         # H2O of every cell set back before each RunCells
+               "HOST_INPUTS": {"VOLR": "RELATIVE_VOLUME"},   # host variables as components
+               "HOST_INPUTS_TAU_DAYS": 365}
     """
 
     # Create the destination directory path if it doesn't exist
@@ -438,6 +446,10 @@ def create_phreeqc_module_json(
         "COMPONENT_H2O": phreeqc_component_h2o,
         "BGC_GENERAL_MOBILE_SPECIES": phreeqc_mobile_species
     }
+
+    # Add optional module keys (EQ-C transport and water options, host inputs)
+    for _k, _v in (phreeqc_module_options or {}).items():
+        config[str(_k).upper()] = _v
 
     # Add optional temperature mapping
     if phreeqc_temperature_mapping:

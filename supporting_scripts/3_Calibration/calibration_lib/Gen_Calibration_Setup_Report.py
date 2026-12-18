@@ -2815,9 +2815,14 @@ def _lisflood_replay_command(model_config: Dict[str, Any],
         if not os.path.isfile(state):
             logger.warning(f"start_state not found: {state} - every evaluation "
                            "would fail; produce it with replay.py --state-out first")
+    # openWQ time steps per LISFLOOD step (model config lisflood_openwq_substeps; None = LISFLOOD's
+    # NoRoutSteps, the replay default). An equilibrium PHREEQC model (EQ-Ce) runs its chemistry once per
+    # openWQ step: 1 = PHREEQC once per day (EQ-Ce: pH within 0.005, ions within ~2 % of 8 steps per day).
+    _sub = model_config.get("lisflood_openwq_substeps")
+    sub = f" --substeps {int(_sub)}" if _sub not in (None, "", 0) else ""
     return (f"cd {{eval_dir}} && {py} {replay or '<path to replay.py>'} "
             f"{record or '<OpenWQRecordDir of the LISFLOOD settings>'} "
-            "{master_json} --no-budget --diag-dir {eval_dir}"
+            "{master_json} --no-budget --diag-dir {eval_dir}" + sub
             + (f" --state-in {state}" if state else ""))
 
 

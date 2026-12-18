@@ -1222,6 +1222,7 @@ def Gen_Input_Driver(
             phreeqc_temperature_mapping=phreeqc_temperature_mapping,
             phreeqc_pressure_mapping=phreeqc_pressure_mapping,
             phreeqc_diagnostics=kwargs.get("phreeqc_diagnostics"),
+            phreeqc_module_options=kwargs.get("phreeqc_module_options"),
         )
     elif bgc_module_name == "NATIVE_BGC_FLEX":
         # Copy the selected BGC framework file

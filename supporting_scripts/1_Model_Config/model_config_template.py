@@ -234,6 +234,21 @@ phreeqc_pressure_mapping = None   # Maps compartment → pressure variable (atm)
 # TIP: Run once with [] and check the log to see detected component names.
 phreeqc_chemical_species_names = []
 
+# Further keys of the PHREEQC module file, written as given (key upper-cased). For an equilibrium model whose
+# major ions are transported (EQ-C of the OpenWQ PHREEQC paper):
+#   phreeqc_module_options = {"NEUTRAL_CARRIERS": True,   # mobile components move as neutral formulas
+#                             "RESET_WATER": True}        # H2O of every cell reset before each RunCells
+phreeqc_module_options = None
+# Read-out components set by OpenWQ after each RunCells, e.g. {"Phx": "pH", "Hcx": "HCO3-"} (pH, or the
+# molality of an aqueous species x the component's gfw); each must be a component of the .pqi (nonzero in a
+# SOLUTION) and in phreeqc_mobile_species. Observations: pH, sulfate (as S), bicarbonate / alkalinity
+# (OBS_SPECIES_ALIASES of Gen_Observation_Sources).
+phreeqc_diagnostics = None
+
+# LISFLOOD only: openWQ time steps per LISFLOOD step (the calibration replays the recording with
+# --substeps). None = LISFLOOD's NoRoutSteps. An equilibrium PHREEQC model may use 1 (chemistry once per day).
+lisflood_openwq_substeps = None
+
 
 # ──────────────────────────────────────────────────────────────────────────────
 #  SECTION 4b: DISSOLVED TRANSPORT MODULE
