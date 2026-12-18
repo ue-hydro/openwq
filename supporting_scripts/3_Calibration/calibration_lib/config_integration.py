@@ -2523,6 +2523,26 @@ def get_species_observation_availability(
             }
         return result
 
+    # The model-config run wrote the basin-clipped observations of EVERY selected source
+    # (observation_data_sources: GRQA, GEMStat, Waterbase, ...) in model-species names: a species has
+    # observations when it is in that file. The GRQA-file check below sees only GRQA, which has no major
+    # ions (an equilibrium PHREEQC model compares Ca, Mg, S, pH, HCO3 ... with GEMStat / Waterbase data).
+    try:
+        _d2s = str(model_config.get("dir2save_input_files") or "")
+        _clip = os.path.join(_d2s, "openwq_in", "obs_clipped_data", "observations_all_sources.csv")
+        if _d2s and os.path.isfile(_clip):
+            import pandas as _pd
+            _cnt = _pd.read_csv(_clip, usecols=["parameter"])["parameter"].astype(str).value_counts().to_dict()
+            if any(sp in _cnt for sp in species_list):
+                for sp in species_list:
+                    _n = int(_cnt.get(sp, 0))
+                    result[sp] = {"has_obs": _n > 0, "source": "observation_data_sources",
+                                  "details": (f"{_n} observations in the basin (obs_clipped_data)" if _n
+                                              else "no observations in the basin (obs_clipped_data)")}
+                return result
+    except Exception as exc:
+        logger.debug(f"clipped observations not read: {exc}")
+
     if source == "grqa":
         grqa_path = model_config.get("grqa_local_data_path", "")
 
