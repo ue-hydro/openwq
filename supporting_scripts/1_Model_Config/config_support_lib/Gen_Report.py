@@ -874,7 +874,7 @@ def _extract_observations_for_report(
         river_network_shapefile, basin_shapefile, chemical_species, output_dir,
         observation_data_sources=("grqa",), grqa_local_data_path=None,
         observation_buffer_km=100, observation_source_manual_paths=None,
-        observation_dedup_overlaps="ask", user_observation_csv=None):
+        observation_dedup_overlaps="ask", user_observation_csv=None, observation_years=None):
     """Build the shared search area + species targets, then run the multi-source
     observation orchestrator (Gen_Observation_Sources). Returns
     (stations_geojson_str, stats) or (None, None) if no search area is available.
@@ -949,6 +949,7 @@ def _extract_observations_for_report(
         manual_paths=observation_source_manual_paths,
         extra_frames=extra,
         dedup_mode=observation_dedup_overlaps,
+        years=(tuple(int(y) for y in observation_years) if observation_years else None),
         buffer_m=buffer_m, grqa_local_data_path=_grqa_path,
         buffer_km=observation_buffer_km, unmapped_species=unmapped_species)
 
@@ -1397,6 +1398,7 @@ def generate_simulation_report(
         observation_data_sources=None,
         observation_source_manual_paths=None,
         observation_dedup_overlaps="ask",
+        observation_years=None,          # [first, last] year: limits the sources that query by date (WQP); None = all years
         grqa_local_data_path=None,
         grqa_buffer_km=10,
         user_observation_csv=None,
@@ -1518,7 +1520,8 @@ def generate_simulation_report(
                     observation_buffer_km=grqa_buffer_km,
                     observation_source_manual_paths=observation_source_manual_paths,
                     observation_dedup_overlaps=observation_dedup_overlaps,
-                    user_observation_csv=user_observation_csv if _has_usercsv else None)
+                    user_observation_csv=user_observation_csv if _has_usercsv else None,
+                    observation_years=observation_years)
                 _att_srcs = obs_stats.get("sources_attempted", []) if obs_stats else []
                 if len(_att_srcs) > 1:
                     _obs_label = "Multi-Source"   # breakdown box lists each source
@@ -4412,6 +4415,7 @@ def generate_report(
         observation_data_sources=None,
         observation_source_manual_paths=None,
         observation_dedup_overlaps="ask",
+        observation_years=None,          # [first, last] year: limits the sources that query by date (WQP); None = all years
         grqa_local_data_path=None,
         grqa_buffer_km=10,
         user_observation_csv=None,
@@ -4498,6 +4502,7 @@ def generate_report(
             observation_data_sources=observation_data_sources,
             observation_source_manual_paths=observation_source_manual_paths,
             observation_dedup_overlaps=observation_dedup_overlaps,
+            observation_years=observation_years,
             grqa_local_data_path=grqa_local_data_path,
             grqa_buffer_km=grqa_buffer_km,
             user_observation_csv=user_observation_csv,

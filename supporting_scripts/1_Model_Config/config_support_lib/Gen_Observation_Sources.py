@@ -260,8 +260,9 @@ WQP_PARAM_MAP = {
     "Sulfate": "SO4", "Bicarbonate": "HCO3", "Alkalinity": "Alk", "Alkalinity, total": "Alk",
 }
 _WQP_CHAR_LOWER = {k.lower(): v for k, v in WQP_PARAM_MAP.items()}
-# Major ions are requested in their OWN WQP query (a large ion pull that times out does not cost the other species, and
-# the query of the other species stays exactly as before), and kept only in water-concentration units (mg/l, incl.
+# Major ions are requested in their OWN WQP queries, one per characteristic and water samples only (a large ion pull that
+# times out costs only that ion, and the query of the other species stays exactly as before; with observation_years
+# the requests stay small), and kept only in water-concentration units (mg/l, incl.
 # "mg/l CaCO3" for alkalinity): resultPhysChem also returns sediment / tissue results (mg/kg) and ueq/l.
 _WQP_ION_SPECIES = {"Ca", "Mg", "Na", "K", "Cl", "SO4", "HCO3", "Alk"}
 
@@ -579,10 +580,10 @@ def _adapter_wqp(key, ctx) -> pd.DataFrame:
     from urllib.parse import urlencode
     yrs = ctx.get("years")
 
-    def _query(group, label):
+    def _query(group, label, extra=(), timeout=120):
         params = [("bBox", f"{w},{s},{e},{n}"), ("mimeType", "csv"), ("zip", "no"),
                   ("dataProfile", "resultPhysChem"), ("providers", "NWIS"),
-                  ("providers", "STORET")]
+                  ("providers", "STORET")] + list(extra)
         for c in group:
             params.append(("characteristicName", c))   # exact WQP name, verbatim
         if yrs:
@@ -590,7 +591,7 @@ def _adapter_wqp(key, ctx) -> pd.DataFrame:
         url = "https://www.waterqualitydata.us/data/Result/search?" + urlencode(params)
         print(f"  Querying WQP API{label} (bbox={w:.2f},{s:.2f},{e:.2f},{n:.2f})...")
         try:
-            with urllib.request.urlopen(url, timeout=120) as resp:  # noqa: S310
+            with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310
                 raw = resp.read().decode("utf-8", "replace")
             return pd.read_csv(io.StringIO(raw), low_memory=False)
         except Exception as exc:
@@ -599,15 +600,16 @@ def _adapter_wqp(key, ctx) -> pd.DataFrame:
 
     base = [c for c in chars if WQP_PARAM_MAP[c] not in _WQP_ION_SPECIES]
     ions = [c for c in chars if WQP_PARAM_MAP[c] in _WQP_ION_SPECIES]
+    # major ions: one request per characteristic, water samples only (no sediment / tissue), longer timeout
+    jobs = ([(base, "", (), 120)] if base else []) + [([c], f" ({c})", (("sampleMedia", "Water"),), 600) for c in ions]
     frames, n_failed, n_query = [], 0, 0
-    for group, label in ((base, ""), (ions, " (major ions)")):
-        if group:
-            n_query += 1
-            d = _query(group, label)
-            if d is None:
-                n_failed += 1
-            elif len(d):
-                frames.append(d)
+    for group, label, extra, tmo in jobs:
+        n_query += 1
+        d = _query(group, label, extra, tmo)
+        if d is None:
+            n_failed += 1
+        elif len(d):
+            frames.append(d)
     if n_failed == n_query:                      # every query failed: as before, the source is unavailable
         ctx["_status"] = "download_failed"
         return _empty_harmonized()
