@@ -426,6 +426,7 @@ def _build_settings_section(settings: Dict[str, Any]) -> str:
         ("Temporal Resolution", settings.get("temporal_resolution", "native")),
         ("Aggregation Method", settings.get("aggregation_method", "mean")),
         ("Combine stations", settings.get("station_aggregation", "pooled")),
+        ("KGE bias as a shift", ", ".join(settings.get("shift_bias_species") or []) or "none"),
         ("Random Seed", str(settings.get("random_seed", "None"))),
         ("Early stop (DDS patience)", _early_stop_label(settings)),
         ("Convergence stop (PDDS)",
@@ -3097,6 +3098,14 @@ def _build_interactive_settings_section(container_runtime_default: str = "docker
                 "station_median = median of the per-station values. station_mean_bounded = "
                 "1 - mean of E/(2-E) over stations (E = per-station KGE/NSE): every station "
                 "counts, none can dominate.")}
+        </div>
+        <div class="form-row">
+            {rh.build_form_input("shift_bias_species", "KGE bias as a shift (species)", "",
+                hint="Species (comma-separated) whose KGE bias term is (mean sim - mean obs) / sd obs "
+                     "instead of the ratio of means: for variables on a shifted scale such as pH "
+                     "(Phx), where a 0.6-unit offset at pH 8 is only a ratio of 0.93 and the plain "
+                     "KGE hardly sees it. Empty = plain KGE for every species.",
+                placeholder="Phx")}
         </div>
         <div class="form-row">
             {rh.build_form_select("metric_focus", "Objective focus",
@@ -5879,6 +5888,8 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     s.aggregation_method = document.getElementById('aggregation_method').value;
     const _saEl = document.getElementById('station_aggregation');
     s.station_aggregation = _saEl ? _saEl.value : 'pooled';
+    const _sbEl = document.getElementById('shift_bias_species');
+    s.shift_bias_species = _sbEl ? _sbEl.value.split(/[\s,;]+/).filter(function (x) { return x; }) : [];
     s.random_seed = parseInt(document.getElementById('random_seed').value) || 42;
     // DDS early stop (patience): OFF -> null -> `None` (run the full budget).
     var _esEl = document.getElementById('early_stop_enabled');
@@ -6236,6 +6247,9 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     lines.push('# samples as one series), "station_median" or "station_mean_bounded"');
     lines.push('# (1 - mean of E/(2-E) over the per-station efficiencies E).');
     lines.push('station_aggregation = ' + pyRepr(s.station_aggregation || 'pooled'));
+    lines.push('# Species whose KGE bias term is a shift, (mean sim - mean obs) / sd obs,');
+    lines.push('# instead of the ratio of means (pH: Phx). [] = plain KGE for every species.');
+    lines.push('shift_bias_species = ' + pyRepr(s.shift_bias_species || []));
     lines.push('random_seed = ' + pyRepr(s.random_seed));
     lines.push('# DDS early stop ("patience"): None = OFF (run the full max_evaluations');
     lines.push('# budget, recommended); an integer N = stop as soon as N consecutive');
@@ -6512,6 +6526,7 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     lines.push('        "temporal_resolution": temporal_resolution,');
     lines.push('        "aggregation_method": aggregation_method,');
     lines.push('        "station_aggregation": station_aggregation,');
+    lines.push('        "shift_bias_species": shift_bias_species,');
     lines.push('        "calibration_targets": calibration_targets,');
     lines.push('        "objective_weights": objective_weights,');
     lines.push('        "random_seed": random_seed,');
@@ -6625,6 +6640,7 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     lines.push('        temporal_resolution=temporal_resolution,');
     lines.push('        aggregation_method=aggregation_method,');
     lines.push('        station_aggregation=station_aggregation,');
+    lines.push('        shift_bias_species=shift_bias_species,');
     // Runtime chosen in the setup report (docker / apptainer), overriding
     // whatever the model config defaulted to.
     lines.push('        container_runtime=container_runtime,');

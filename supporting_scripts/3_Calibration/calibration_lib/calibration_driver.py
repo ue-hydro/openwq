@@ -809,6 +809,7 @@ def run_calibration(
         # score the calibration window only (the spin-up is simulated, not scored)
         score_period=kwargs.get("calibration_period"),
         station_aggregation=station_aggregation,
+        shift_bias_species=kwargs.get("shift_bias_species"),
     )
 
     # Simulated discharge of the host model (column discharge_m3s, m3/s) next
@@ -2362,6 +2363,7 @@ def run_calibration(
         "temporal_resolution": kwargs.get("temporal_resolution", "native"),
         "aggregation_method": kwargs.get("aggregation_method", "mean"),
         "station_aggregation": kwargs.get("station_aggregation") or "pooled",
+        "shift_bias_species": kwargs.get("shift_bias_species") or [],
         "calibration_targets": calibration_targets or {},
         "random_seed": random_seed,
         "early_stop_patience": early_stop_patience,
@@ -2837,7 +2839,8 @@ def _run_validation_and_combine(*, work_dir, results_dir, validation_period,
             zone_select=getattr(obj_func, "zone_select", None),
             metric_focus=getattr(obj_func, "metric_focus", "both"),
             score_period=score_period,
-            station_aggregation=getattr(obj_func, "station_aggregation", "pooled"))
+            station_aggregation=getattr(obj_func, "station_aggregation", "pooled"),
+            shift_bias_species=sorted(getattr(obj_func, "shift_bias_species", ()) or ()))
 
     # Calibration half + best parameters from the GLOBAL-best eval folder
     # (ground truth across all runs/resumes) — independent of obj_func's
@@ -3002,7 +3005,9 @@ def _rebuild_best_fit_from_evals(work_dir, calibration_settings, model_config):
             use_primary_only=cs.get("use_primary_only", True),
             zone_select=cs.get("zone_select"),
             metric_focus=cs.get("metric_focus", "both"),
-            score_period=cs.get("calibration_period"))
+            score_period=cs.get("calibration_period"),
+            station_aggregation=cs.get("station_aggregation") or "pooled",
+            shift_bias_species=cs.get("shift_bias_species"))
         _of.compute(Path(best_dir) / "openwq_out")
         return (_of.get_matched_data(), _of.get_simulated_data(),
                 os.path.basename(best_dir))
@@ -3540,6 +3545,8 @@ def run_sensitivity_analysis(**kwargs) -> Dict:
         coupled_river=_spatial.get("coupled_river", False),
         use_primary_only=kwargs.get("use_primary_only", True),
         score_period=kwargs.get("calibration_period"),
+        station_aggregation=kwargs.get("station_aggregation") or "pooled",
+        shift_bias_species=kwargs.get("shift_bias_species"),
     )
 
     # Parameter info

@@ -60,7 +60,8 @@ class ObjectiveFunction:
                  metric_focus: str = "both",
                  coupled_river: bool = False,
                  score_period=None,
-                 station_aggregation: str = "pooled"):
+                 station_aggregation: str = "pooled",
+                 shift_bias_species: Optional[List[str]] = None):
         """
         Initialize objective function calculator.
 
@@ -107,6 +108,13 @@ class ObjectiveFunction:
               collapsed station cannot dominate but every station counts.
               Metrics that are not an efficiency (RMSE, PBIAS) use the plain
               mean of the per-station values.
+        shift_bias_species : list of str, optional
+            Species whose KGE bias term is a SHIFT, (mean_sim - mean_obs) /
+            sd_obs, instead of the ratio of means (mean_sim / mean_obs - 1).
+            For variables on a shifted scale such as pH: at pH 8 a bias of
+            0.6 units is only beta = 0.93, so the plain KGE hardly sees it
+            (KGE_sb, used for pH in the PHREEQC paper and the northern
+            basins). The other species keep the plain KGE.
         """
         self.observation_path = observation_path
         self.target_species = target_species
@@ -123,6 +131,10 @@ class ObjectiveFunction:
                 f"Invalid station_aggregation '{station_aggregation}'. "
                 f"Valid options: {list(valid_station_agg)}")
         self.station_aggregation = station_aggregation
+        self.shift_bias_species = {str(x) for x in (shift_bias_species or [])}
+        if self.shift_bias_species:
+            logger.info(f"KGE bias as a shift (mean_sim - mean_obs)/sd_obs for: "
+                        f"{sorted(self.shift_bias_species)}")
         if station_aggregation != "pooled":
             logger.info(f"Stations combined as '{station_aggregation}' (per-station values, "
                         f"not one pooled series)")
@@ -448,9 +460,12 @@ class ObjectiveFunction:
             return float(1.0 - np.mean(e / (2.0 - e)))
         return float(np.mean(vals))
 
-    def _metric_value(self, obs_vals: np.ndarray, sim_vals: np.ndarray) -> float:
+    def _metric_value(self, obs_vals: np.ndarray, sim_vals: np.ndarray,
+                      species: Optional[str] = None) -> float:
         """The objective (lower is better) of one obs/sim pair set with the
-        configured metric and focus."""
+        configured metric and focus. ``species`` in ``shift_bias_species``:
+        the KGE bias term is the shift (mean_sim - mean_obs) / sd_obs."""
+        shift = species is not None and str(species) in self.shift_bias_species
         if self.metric_focus in ("phase", "magnitude"):
             # PHASE / MAGNITUDE focus is defined via the universal KGE
             # decomposition (correlation r vs variability+bias) and so
@@ -459,12 +474,14 @@ class ObjectiveFunction:
             # sum — only the r/alpha/beta decomposition cleanly isolates
             # "phase" from "magnitude".  ('both' keeps the chosen metric.)
             _sr, _sa, _sb = self._FOCUS_WEIGHTS[self.metric_focus]
-            return 1.0 - self.kge_scaled(obs_vals, sim_vals, _sr, _sa, _sb)
+            return 1.0 - self.kge_scaled(obs_vals, sim_vals, _sr, _sa, _sb, shift=shift)
         if self.metric == "RMSE":
             return self.rmse(obs_vals, sim_vals)
         if self.metric == "NSE":
             return self.nse_minimization(obs_vals, sim_vals)
         if self.metric == "KGE":
+            if shift:
+                return 1.0 - self.kge_sb(obs_vals, sim_vals)
             return self.kge_minimization(obs_vals, sim_vals)
         if self.metric == "PBIAS":
             # Perfect bias = 0; minimise its absolute value.
@@ -552,7 +569,7 @@ class ObjectiveFunction:
                     _m = ~(np.isnan(_o) | np.isnan(_s))
                     if _m.sum() < 2:
                         continue
-                    _robjs[_sp] = self._metric_value(_o[_m], _s[_m])
+                    _robjs[_sp] = self._metric_value(_o[_m], _s[_m], _sp)
                 if _robjs:
                     _tw = sum(self.weights.get(k, 1.0) for k in _robjs)
                     self._last_reach_objectives[_rid] = sum(
@@ -578,7 +595,7 @@ class ObjectiveFunction:
             if len(obs_vals) < 2:
                 continue
 
-            objectives[species] = self._metric_value(obs_vals, sim_vals)
+            objectives[species] = self._metric_value(obs_vals, sim_vals, species)
 
         if not objectives:
             return 1e10
@@ -1124,10 +1141,12 @@ class ObjectiveFunction:
 
     @staticmethod
     def kge_scaled(obs: np.ndarray, sim: np.ndarray,
-                   sr: float = 1.0, sa: float = 1.0, sb: float = 1.0) -> float:
+                   sr: float = 1.0, sa: float = 1.0, sb: float = 1.0,
+                   shift: bool = False) -> float:
         """KGE with per-component scaling factors so the objective can favour
         PHASE (correlation r) or MAGNITUDE (variability alpha + bias beta).
-        With sr=sa=sb=1 this is the standard KGE."""
+        With sr=sa=sb=1 this is the standard KGE. ``shift``: the bias term is
+        (mean_sim - mean_obs) / sd_obs (KGE_sb) instead of beta - 1."""
         mask = ~(np.isnan(obs) | np.isnan(sim))
         o, s = obs[mask], sim[mask]
         if len(o) < 2:
@@ -1137,10 +1156,14 @@ class ObjectiveFunction:
         else:
             r = np.corrcoef(o, s)[0, 1]
         alpha = np.nanstd(s) / np.nanstd(o) if np.nanstd(o) != 0 else 0.0
-        beta = np.nanmean(s) / np.nanmean(o) if np.nanmean(o) != 0 else 0.0
+        if shift:
+            bias = ((np.nanmean(s) - np.nanmean(o)) / np.nanstd(o)
+                    if np.nanstd(o) != 0 else np.inf)
+        else:
+            bias = (np.nanmean(s) / np.nanmean(o) if np.nanmean(o) != 0 else 0.0) - 1.0
         return 1.0 - np.sqrt((sr * (r - 1)) ** 2
                              + (sa * (alpha - 1)) ** 2
-                             + (sb * (beta - 1)) ** 2)
+                             + (sb * bias) ** 2)
 
     @staticmethod
     def rmse(obs: np.ndarray, sim: np.ndarray) -> float:
@@ -1180,6 +1203,13 @@ class ObjectiveFunction:
         # KGE
         kge_val = 1.0 - np.sqrt((r - 1) ** 2 + (alpha - 1) ** 2 + (beta - 1) ** 2)
         return kge_val
+
+    @staticmethod
+    def kge_sb(obs: np.ndarray, sim: np.ndarray) -> float:
+        """KGE with the bias term as a shift, (mean_sim - mean_obs) / sd_obs
+        (shift-invariant KGE, KGE_sb), for variables on a shifted scale such
+        as pH. Same r and alpha as :meth:`kge`."""
+        return ObjectiveFunction.kge_scaled(obs, sim, shift=True)
 
     @staticmethod
     def kge_minimization(obs: np.ndarray, sim: np.ndarray) -> float:
@@ -1318,6 +1348,7 @@ def compute_all_metrics(matched_data, species=None):
             r2 = float(r * r)
         return {
             "KGE":   float(ObjectiveFunction.kge(o, s)),
+            "KGE_sb": float(ObjectiveFunction.kge_sb(o, s)),
             "NSE":   float(ObjectiveFunction.nse(o, s)),
             "RMSE":  float(ObjectiveFunction.rmse(o, s)),
             "PBIAS": float(ObjectiveFunction.pbias(o, s)),
