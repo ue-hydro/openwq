@@ -594,13 +594,28 @@ def _adapter_wqp(key, ctx) -> pd.DataFrame:
         if dates:
             params += [("startDateLo", dates[0]), ("startDateHi", dates[1])]
         url = "https://www.waterqualitydata.us/data/Result/search?" + urlencode(params)
+        # every complete response is kept in the case's obs_cache (one file per request URL), so a rebuild of the case
+        # reads the same observations again instead of asking a slow or unavailable WQP
+        import hashlib
+        cache = Path(ctx["cache_dir"]) / "wqp" / (hashlib.sha1(url.encode()).hexdigest()[:20] + ".csv")
+        if cache.exists() and cache.stat().st_size > 0:
+            print(f"  WQP{label}: cached response ({cache.name}).")
+            return pd.read_csv(cache, low_memory=False)
         print(f"  Querying WQP API{label} (bbox={w:.2f},{s:.2f},{e:.2f},{n:.2f})...")
         # a connection reset (WQP refusing requests for a while after a long one) is retried after a pause
         for wait in (60, 180, None):
             try:
                 with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310
                     raw = resp.read().decode("utf-8", "replace")
-                return pd.read_csv(io.StringIO(raw), low_memory=False)
+                d = pd.read_csv(io.StringIO(raw), low_memory=False)
+                try:
+                    cache.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = cache.with_suffix(".part")
+                    tmp.write_text(raw, encoding="utf-8")
+                    tmp.replace(cache)
+                except OSError as cexc:
+                    print(f"  WQP{label}: response not cached ({cexc}).")
+                return d
             except Exception as exc:
                 reset = isinstance(exc, ConnectionError) or isinstance(getattr(exc, "reason", None), ConnectionError)
                 if reset and wait:
