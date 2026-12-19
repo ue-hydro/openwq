@@ -607,9 +607,10 @@ def _adapter_wqp(key, ctx) -> pd.DataFrame:
     for group, label, extra, tmo in jobs:
         n_query += 1
         d = _query(group, label, extra, tmo)
-        if d is None and extra and yrs and yrs[1] > yrs[0]:
-            # an ion request too large for one response: the same request year by year
-            parts = [_query(group, f"{label[:-1]}, {y})", extra, tmo, (y, y)) for y in range(int(yrs[0]), int(yrs[1]) + 1)]
+        if d is None and yrs and yrs[1] > yrs[0]:
+            # a request too large for one response (timed out): the same request year by year
+            lab = f"{label[:-1]}, " if label else " ("
+            parts = [_query(group, f"{lab}{y})", extra, 600, (y, y)) for y in range(int(yrs[0]), int(yrs[1]) + 1)]
             ok_parts = [p for p in parts if p is not None]
             d = pd.concat(ok_parts, ignore_index=True, sort=False) if ok_parts else None
         if d is None:
