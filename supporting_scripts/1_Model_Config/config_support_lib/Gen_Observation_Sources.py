@@ -255,8 +255,15 @@ WQP_PARAM_MAP = {
     "Organic carbon": "DOC",
     "Chlorophyll a": "chl-a",
     "Temperature, water": "WTEMP",
+    # major ions (names checked against the WQP characteristicname vocabulary, 19 Dec 2026)
+    "Calcium": "Ca", "Magnesium": "Mg", "Sodium": "Na", "Potassium": "K", "Chloride": "Cl",
+    "Sulfate": "SO4", "Bicarbonate": "HCO3", "Alkalinity": "Alk", "Alkalinity, total": "Alk",
 }
 _WQP_CHAR_LOWER = {k.lower(): v for k, v in WQP_PARAM_MAP.items()}
+# Major ions are requested in their OWN WQP query (a large ion pull that times out does not cost the other species, and
+# the query of the other species stays exactly as before), and kept only in water-concentration units (mg/l, incl.
+# "mg/l CaCO3" for alkalinity): resultPhysChem also returns sediment / tissue results (mg/kg) and ueq/l.
+_WQP_ION_SPECIES = {"Ca", "Mg", "Na", "K", "Cl", "SO4", "HCO3", "Alk"}
 
 # NOTE: Waterbase, CAMELS-Chem and GEMStat use dedicated adapters with their own
 # parameter maps (WATERBASE_LABEL_MAP, CAMELS_WIDE_MAP, GEMSTAT_FILE_CODES). The
@@ -569,28 +576,45 @@ def _adapter_wqp(key, ctx) -> pd.DataFrame:
     if not chars:
         print("  WQP: none of the target species are WQP-mappable; skipping.")
         return _empty_harmonized()
-    params = [("bBox", f"{w},{s},{e},{n}"), ("mimeType", "csv"), ("zip", "no"),
-              ("dataProfile", "resultPhysChem"), ("providers", "NWIS"),
-              ("providers", "STORET")]
-    for c in chars:
-        params.append(("characteristicName", c))   # exact WQP name, verbatim
-    yrs = ctx.get("years")
-    if yrs:
-        params += [("startDateLo", f"01-01-{yrs[0]}"), ("startDateHi", f"12-31-{yrs[1]}")]
     from urllib.parse import urlencode
-    url = "https://www.waterqualitydata.us/data/Result/search?" + urlencode(params)
-    print(f"  Querying WQP API (bbox={w:.2f},{s:.2f},{e:.2f},{n:.2f})...")
-    try:
-        with urllib.request.urlopen(url, timeout=120) as resp:  # noqa: S310
-            raw = resp.read().decode("utf-8", "replace")
-        df = pd.read_csv(io.StringIO(raw), low_memory=False)
-    except Exception as exc:
-        print(f"  WARNING: WQP query failed ({exc}). Skipping.")
+    yrs = ctx.get("years")
+
+    def _query(group, label):
+        params = [("bBox", f"{w},{s},{e},{n}"), ("mimeType", "csv"), ("zip", "no"),
+                  ("dataProfile", "resultPhysChem"), ("providers", "NWIS"),
+                  ("providers", "STORET")]
+        for c in group:
+            params.append(("characteristicName", c))   # exact WQP name, verbatim
+        if yrs:
+            params += [("startDateLo", f"01-01-{yrs[0]}"), ("startDateHi", f"12-31-{yrs[1]}")]
+        url = "https://www.waterqualitydata.us/data/Result/search?" + urlencode(params)
+        print(f"  Querying WQP API{label} (bbox={w:.2f},{s:.2f},{e:.2f},{n:.2f})...")
+        try:
+            with urllib.request.urlopen(url, timeout=120) as resp:  # noqa: S310
+                raw = resp.read().decode("utf-8", "replace")
+            return pd.read_csv(io.StringIO(raw), low_memory=False)
+        except Exception as exc:
+            print(f"  WARNING: WQP query{label} failed ({exc}). Skipping.")
+            return None
+
+    base = [c for c in chars if WQP_PARAM_MAP[c] not in _WQP_ION_SPECIES]
+    ions = [c for c in chars if WQP_PARAM_MAP[c] in _WQP_ION_SPECIES]
+    frames, n_failed, n_query = [], 0, 0
+    for group, label in ((base, ""), (ions, " (major ions)")):
+        if group:
+            n_query += 1
+            d = _query(group, label)
+            if d is None:
+                n_failed += 1
+            elif len(d):
+                frames.append(d)
+    if n_failed == n_query:                      # every query failed: as before, the source is unavailable
         ctx["_status"] = "download_failed"
         return _empty_harmonized()
-    if df is None or len(df) == 0:
+    if not frames:
         print("  WQP: no records in area.")
         return _empty_harmonized()
+    df = pd.concat(frames, ignore_index=True, sort=False)
     lat_c = _first_present(df, ["ActivityLocation/LatitudeMeasure",
                                 "LatitudeMeasure", "lat"])
     lon_c = _first_present(df, ["ActivityLocation/LongitudeMeasure",
@@ -609,6 +633,9 @@ def _adapter_wqp(key, ctx) -> pd.DataFrame:
     })
     out = pd.concat([out.reset_index(drop=True), dt.reset_index(drop=True)], axis=1)
     out = out.dropna(subset=["parameter"])
+    ion = out["parameter"].isin(_WQP_ION_SPECIES)
+    if ion.any():
+        out = out[~ion | out["units"].astype(str).str.lower().str.contains("mg/l")]
     return _finalize(out, "WQP")
 
 
