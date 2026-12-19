@@ -580,14 +580,15 @@ def _adapter_wqp(key, ctx) -> pd.DataFrame:
     from urllib.parse import urlencode
     yrs = ctx.get("years")
 
-    def _query(group, label, extra=(), timeout=120):
+    def _query(group, label, extra=(), timeout=120, years=None):
+        years = years or yrs
         params = [("bBox", f"{w},{s},{e},{n}"), ("mimeType", "csv"), ("zip", "no"),
                   ("dataProfile", "resultPhysChem"), ("providers", "NWIS"),
                   ("providers", "STORET")] + list(extra)
         for c in group:
             params.append(("characteristicName", c))   # exact WQP name, verbatim
-        if yrs:
-            params += [("startDateLo", f"01-01-{yrs[0]}"), ("startDateHi", f"12-31-{yrs[1]}")]
+        if years:
+            params += [("startDateLo", f"01-01-{years[0]}"), ("startDateHi", f"12-31-{years[1]}")]
         url = "https://www.waterqualitydata.us/data/Result/search?" + urlencode(params)
         print(f"  Querying WQP API{label} (bbox={w:.2f},{s:.2f},{e:.2f},{n:.2f})...")
         try:
@@ -606,6 +607,11 @@ def _adapter_wqp(key, ctx) -> pd.DataFrame:
     for group, label, extra, tmo in jobs:
         n_query += 1
         d = _query(group, label, extra, tmo)
+        if d is None and extra and yrs and yrs[1] > yrs[0]:
+            # an ion request too large for one response: the same request year by year
+            parts = [_query(group, f"{label[:-1]}, {y})", extra, tmo, (y, y)) for y in range(int(yrs[0]), int(yrs[1]) + 1)]
+            ok_parts = [p for p in parts if p is not None]
+            d = pd.concat(ok_parts, ignore_index=True, sort=False) if ok_parts else None
         if d is None:
             n_failed += 1
         elif len(d):
