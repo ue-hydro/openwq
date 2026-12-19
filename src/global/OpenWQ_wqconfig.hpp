@@ -863,6 +863,8 @@ class OpenWQ_wqconfig::CH_model_::PHREEQC_{
     bool coupling_ready = false;
     bool neutral_carriers = false;                        // "NEUTRAL_CARRIERS": mobile components move as neutral formulas
     bool reset_water = false;                             // "RESET_WATER": H2O of every cell set to its first value before each RunCells
+    double max_solute_g_l = 0.0;                          // "MAX_SOLUTE_G_L": cells whose transported solutes exceed it keep their last state (0 = off)
+    long max_solute_skipped_total = 0;                    // cell-steps kept by MAX_SOLUTE_G_L (log)
     int comp_H2O = -1;                                    // component index of H2O (SetComponentH2O)
     std::vector<double> h2o_ref;                          // [cell] H2O component at the first call (mol/L)
     std::vector<double> renewal_tau_s;                    // [cell], 0 = none

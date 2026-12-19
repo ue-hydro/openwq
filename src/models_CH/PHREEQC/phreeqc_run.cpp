@@ -188,6 +188,23 @@ static void phreeqc_prepare_coupling(
         OpenWQ_output.ConsoleLog(OpenWQ_wqconfig, msg_string, true, true);
     }
 
+    // MAX_SOLUTE_G_L: a cell whose transported solutes (sum of the mobile components, g/L) exceed this value is not a
+    // dilute solution - a near-dry host cell, where the solute mass sits over a vanishing water volume. PHREEQC cannot
+    // solve it (the neutral carriers drive its H, O and water negative) and, with the error handler of the setup, the
+    // first such failure stops PhreeqcRM from reacting every cell after it in that step. Such a cell keeps its last
+    // PHREEQC state for the step: no transport change is handed to PHREEQC and no reaction change is applied to its
+    // mass. Off (0) unless set, so existing models are unchanged.
+    {
+        const auto& bm = OpenWQ_json.BGC_module;
+        P.max_solute_g_l = (bm.contains("MAX_SOLUTE_G_L") && bm["MAX_SOLUTE_G_L"].is_number())
+            ? bm["MAX_SOLUTE_G_L"].get<double>() : 0.0;
+    }
+    if (P.max_solute_g_l > 0.0) {
+        msg_string = "<OpenWQ> PHREEQC: MAX_SOLUTE_G_L: cells whose transported solutes exceed "
+            + std::to_string(P.max_solute_g_l) + " g/L (near-dry cells) keep their last state that step";
+        OpenWQ_output.ConsoleLog(OpenWQ_wqconfig, msg_string, true, true);
+    }
+
     // (2) renewal
     P.renewal_tau_s.assign(nxyz, 0.0);
     P.renewal_ref.assign(nxyz, -1);
@@ -760,6 +777,35 @@ void OpenWQ_CH_model::phreeqc_run(
     unsigned int num_mobile = OpenWQ_wqconfig.CH_model->PHREEQC->mobile_species.size();
     unsigned int num_chem_to_use = std::min(num_mobile, OpenWQ_wqconfig.CH_model->PHREEQC->num_chem);
 
+    // MAX_SOLUTE_G_L (phreeqc_prepare_coupling): cells kept at their last PHREEQC state this step
+    std::vector<char> keep_state(nxyz, 0);
+    if (P.max_solute_g_l > 0.0) {
+        std::vector<double> solute_g_l(nxyz, 0.0);
+        for (unsigned int chemi = 0; chemi < num_chem_to_use; chemi++) {
+            const unsigned int jc = P.mobile_species[chemi];
+            if (P.is_diagnostic[jc] != 0) continue;
+            int k = 0;
+            for (unsigned int icmp = 0; icmp < OpenWQ_hostModelconfig.get_num_HydroComp(); icmp++) {
+                const int nx_ = OpenWQ_hostModelconfig.get_HydroComp_num_cells_x_at(icmp);
+                const int ny_ = OpenWQ_hostModelconfig.get_HydroComp_num_cells_y_at(icmp);
+                const int nz_ = OpenWQ_hostModelconfig.get_HydroComp_num_cells_z_at(icmp);
+                for (int ix = 0; ix < nx_; ix++) for (int iy = 0; iy < ny_; iy++) for (int iz = 0; iz < nz_; iz++) {
+                    const double v = (*OpenWQ_vars.chemass)(icmp)(jc)(ix, iy, iz) / volumes[k];
+                    solute_g_l[k] += std::isfinite(v) ? std::max(v, 0.0) : HUGE_VAL;
+                    k++;
+                }
+            }
+        }
+        long n_keep = 0;
+        for (int i = 0; i < nxyz; i++)
+            if (active_cell(i) && !(solute_g_l[i] <= P.max_solute_g_l)) { keep_state[i] = 1; n_keep++; }
+        P.max_solute_skipped_total += n_keep;
+        if (n_keep > 0 && OpenWQ_wqconfig.debug_mode) {
+            msg_string = "<OpenWQ> PHREEQC: " + std::to_string(n_keep) + " cells above MAX_SOLUTE_G_L kept their last state";
+            OpenWQ_output.ConsoleLog(OpenWQ_wqconfig, msg_string, true, true);
+        }
+    }
+
     for (unsigned int chemi=0;chemi<num_chem_to_use;chemi++){
         indx = 0;
 
@@ -803,6 +849,9 @@ void OpenWQ_CH_model::phreeqc_run(
                         // (set after RunCells, see DIAGNOSTICS)
                         const bool readout = P.is_diagnostic[phreeqc_idx] != 0;
                         if (readout) conc_mol_kgw = 0.0;
+
+                        // MAX_SOLUTE_G_L: the cell keeps its last PHREEQC state (c as read after the last RunCells)
+                        if (keep_state[indx]) { indx++; continue; }
 
                         // Use PHREEQC component index for concentration array.
                         // The change moves the charge, H and O of the
@@ -1081,7 +1130,10 @@ void OpenWQ_CH_model::phreeqc_run(
                         // Delta mass for the chemistry derivative (same slot as transport).
                         // Cells that do not run PHREEQC (no reaction block) keep their mass.
                         const auto& cell_active = OpenWQ_wqconfig.CH_model->PHREEQC->cell_active;
-                        const bool active = cell_active.empty() || cell_active[indx];
+                        // A cell kept by MAX_SOLUTE_G_L keeps its mass, except the read-outs (DIAGNOSTICS), which
+                        // are set from its (re-equilibrated) last state for the current water volume
+                        const bool active = (cell_active.empty() || cell_active[indx])
+                            && (!keep_state[indx] || P.is_diagnostic[phreeqc_idx] != 0);
                         (*OpenWQ_vars.d_chemass_dt_chem)(icmp)(phreeqc_idx)(ix,iy,iz) =
                             active ? (new_mass_g - old_mass_g) : 0.0;
                         if (OpenWQ_wqconfig.debug_mode && active) {

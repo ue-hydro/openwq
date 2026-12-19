@@ -237,7 +237,9 @@ phreeqc_chemical_species_names = []
 # Further keys of the PHREEQC module file, written as given (key upper-cased). For an equilibrium model whose
 # major ions are transported (EQ-C of the OpenWQ PHREEQC paper):
 #   phreeqc_module_options = {"NEUTRAL_CARRIERS": True,   # mobile components move as neutral formulas
-#                             "RESET_WATER": True}        # H2O of every cell reset before each RunCells
+#                             "RESET_WATER": True,        # H2O of every cell reset before each RunCells
+#                             "MAX_SOLUTE_G_L": 50}       # a cell whose transported solutes exceed 50 g/L (a near-dry
+#                                                         # cell) keeps its last PHREEQC state that step (default 0 = off)
 phreeqc_module_options = None
 # Read-out components set by OpenWQ after each RunCells, e.g. {"Phx": "pH", "Hcx": "HCO3-"} (pH, or the
 # molality of an aqueous species x the component's gfw); each must be a component of the .pqi (nonzero in a
@@ -959,6 +961,10 @@ observation_source_manual_paths = {
 #   "false" → keep all rows (may duplicate)
 observation_dedup_overlaps = "ask"
 
+# Years of observations to fetch from the sources that query by date (WQP): [first, last], e.g. [2010, 2021].
+# None = all years (a large basin's full WQP archive can be too large to download in one request).
+observation_years = None
+
 # GRQA observation data (Global River Water Quality Archive).
 # Used to overlay real monitoring station locations on the map and
 # generate a data availability report for your species.
@@ -1211,6 +1217,7 @@ if generate_report:
             observation_data_sources=observation_data_sources,
             observation_source_manual_paths=observation_source_manual_paths,
             observation_dedup_overlaps=observation_dedup_overlaps,
+            observation_years=observation_years,
             grqa_local_data_path=grqa_local_data_path,
             grqa_buffer_km=grqa_buffer_km,
             user_observation_csv=user_observation_csv,
