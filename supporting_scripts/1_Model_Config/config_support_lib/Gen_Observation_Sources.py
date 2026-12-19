@@ -603,10 +603,22 @@ def _adapter_wqp(key, ctx) -> pd.DataFrame:
             return pd.read_csv(cache, low_memory=False)
         print(f"  Querying WQP API{label} (bbox={w:.2f},{s:.2f},{e:.2f},{n:.2f})...")
         # a connection reset (WQP refusing requests for a while after a long one) is retried after a pause
+        # urlopen's timeout bounds each socket read, not the whole response: a WQP that trickles a response never
+        # times out (Mississippi, 19 Dec: one month request hung > 1.5 h). An overall deadline of 1.5 x timeout per
+        # request is treated like a connection reset: pause, then ask again.
+        deadline_s = 1.5 * timeout
         for wait in (60, 180, None):
             try:
+                t0 = time.time(); chunks = []
                 with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310
-                    raw = resp.read().decode("utf-8", "replace")
+                    while True:
+                        c = resp.read(1 << 20)
+                        if not c:
+                            break
+                        chunks.append(c)
+                        if time.time() - t0 > deadline_s:
+                            raise ConnectionError(f"response still incomplete after {deadline_s:.0f} s")
+                raw = b"".join(chunks).decode("utf-8", "replace")
                 d = pd.read_csv(io.StringIO(raw), low_memory=False)
                 try:
                     cache.parent.mkdir(parents=True, exist_ok=True)
