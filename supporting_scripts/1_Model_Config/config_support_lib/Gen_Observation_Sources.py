@@ -35,9 +35,11 @@ in the registry on first download. GRQA, WQP, the redundancy/dedup logic and the
 harmonized schema are the validated core.
 """
 
+import calendar
 import io
 import os
 import sys
+import time
 import json
 import shutil
 import urllib.request
@@ -580,24 +582,33 @@ def _adapter_wqp(key, ctx) -> pd.DataFrame:
     from urllib.parse import urlencode
     yrs = ctx.get("years")
 
-    def _query(group, label, extra=(), timeout=120, years=None):
-        years = years or yrs
+    def _query(group, label, extra=(), timeout=120, dates=None):
+        # dates = (first day, last day) as MM-DD-YYYY; default: the whole observation_years range
+        if dates is None and yrs:
+            dates = (f"01-01-{yrs[0]}", f"12-31-{yrs[1]}")
         params = [("bBox", f"{w},{s},{e},{n}"), ("mimeType", "csv"), ("zip", "no"),
                   ("dataProfile", "resultPhysChem"), ("providers", "NWIS"),
                   ("providers", "STORET")] + list(extra)
         for c in group:
             params.append(("characteristicName", c))   # exact WQP name, verbatim
-        if years:
-            params += [("startDateLo", f"01-01-{years[0]}"), ("startDateHi", f"12-31-{years[1]}")]
+        if dates:
+            params += [("startDateLo", dates[0]), ("startDateHi", dates[1])]
         url = "https://www.waterqualitydata.us/data/Result/search?" + urlencode(params)
         print(f"  Querying WQP API{label} (bbox={w:.2f},{s:.2f},{e:.2f},{n:.2f})...")
-        try:
-            with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310
-                raw = resp.read().decode("utf-8", "replace")
-            return pd.read_csv(io.StringIO(raw), low_memory=False)
-        except Exception as exc:
-            print(f"  WARNING: WQP query{label} failed ({exc}). Skipping.")
-            return None
+        # a connection reset (WQP refusing requests for a while after a long one) is retried after a pause
+        for wait in (60, 180, None):
+            try:
+                with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310
+                    raw = resp.read().decode("utf-8", "replace")
+                return pd.read_csv(io.StringIO(raw), low_memory=False)
+            except Exception as exc:
+                reset = isinstance(exc, ConnectionError) or isinstance(getattr(exc, "reason", None), ConnectionError)
+                if reset and wait:
+                    print(f"  WQP query{label}: connection reset, retrying in {wait} s.")
+                    time.sleep(wait)
+                    continue
+                print(f"  WARNING: WQP query{label} failed ({exc}). Skipping.")
+                return None
 
     base = [c for c in chars if WQP_PARAM_MAP[c] not in _WQP_ION_SPECIES]
     ions = [c for c in chars if WQP_PARAM_MAP[c] in _WQP_ION_SPECIES]
@@ -607,11 +618,21 @@ def _adapter_wqp(key, ctx) -> pd.DataFrame:
     for group, label, extra, tmo in jobs:
         n_query += 1
         d = _query(group, label, extra, tmo)
-        if d is None and yrs and yrs[1] > yrs[0]:
-            # a request too large for one response (timed out): the same request year by year
+        if d is None and yrs:
+            # a request too large for one response (WQP ends a request after ~5 min): the same request year by year;
+            # once a year is still too large (a slow WQP), that year and the years after it month by month
             lab = f"{label[:-1]}, " if label else " ("
-            parts = [_query(group, f"{lab}{y})", extra, 600, (y, y)) for y in range(int(yrs[0]), int(yrs[1]) + 1)]
-            ok_parts = [p for p in parts if p is not None]
+            ok_parts, monthly = [], int(yrs[1]) == int(yrs[0])
+            for y in range(int(yrs[0]), int(yrs[1]) + 1):
+                p = None if monthly else _query(group, f"{lab}{y})", extra, 600, (f"01-01-{y}", f"12-31-{y}"))
+                if p is None:
+                    monthly = True
+                    ms = [_query(group, f"{lab}{y}-{m:02d})", extra, 600,
+                                 (f"{m:02d}-01-{y}", f"{m:02d}-{calendar.monthrange(y, m)[1]:02d}-{y}")) for m in range(1, 13)]
+                    ms = [q for q in ms if q is not None]
+                    p = pd.concat(ms, ignore_index=True, sort=False) if ms else None
+                if p is not None:
+                    ok_parts.append(p)
             d = pd.concat(ok_parts, ignore_index=True, sort=False) if ok_parts else None
         if d is None:
             n_failed += 1
