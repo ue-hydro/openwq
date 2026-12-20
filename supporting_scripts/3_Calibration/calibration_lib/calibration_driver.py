@@ -1294,11 +1294,19 @@ def run_calibration(
                 model_runner._calib_total = 0
             except Exception:
                 pass
-            _ns, _nr, _nb = _repair_invalid_evaluations(
-                work_dir, model_runner, obj_func, n_workers=n_parallel)
+            if kwargs.get("validate_only"):
+                _ns, _nr, _nb = len(_existing), 0, 0   # run.py --validate: no repairs
+            else:
+                _ns, _nr, _nb = _repair_invalid_evaluations(
+                    work_dir, model_runner, obj_func, n_workers=n_parallel)
             logger.info("Resume repair: %d scanned, %d re-run OK, %d still "
                         "failing.", _ns, _nr, _nb)
-            _topup = len(_existing) < max_evaluations and not _converged_before
+            _topup = (len(_existing) < max_evaluations and not _converged_before
+                      and not kwargs.get("validate_only"))   # run.py --validate: no new evaluations
+            if kwargs.get("validate_only"):
+                logger.info("VALIDATE ONLY: no new evaluations; the best of the "
+                            "%d present is re-run over the validation window(s).",
+                            len(_existing))
             if _converged_before:
                 logger.info("RESUME: the search had already converged "
                             "(results/optimization_results.json) - no top-up.")
@@ -1386,7 +1394,9 @@ def run_calibration(
                             param_names=param_names,
                             calibration_parameters=calibration_parameters,
                             param_handler=param_handler,
-                            model_runner=model_runner, obj_func=obj_func)
+                            model_runner=model_runner, obj_func=obj_func,
+                            validation_record_dirs=kwargs.get("validation_record_dirs"),
+                            validation_spinup_days=kwargs.get("validation_spinup_days"))
                     except Exception as _e:
                         logger.warning("Validation re-run on resume "
                                        "skipped: %s", _e)
@@ -2185,7 +2195,9 @@ def run_calibration(
                         param_names=param_names,
                         calibration_parameters=calibration_parameters,
                         param_handler=param_handler, model_runner=model_runner,
-                        obj_func=obj_func, discharge=_discharge)
+                        obj_func=obj_func, discharge=_discharge,
+                        validation_record_dirs=kwargs.get("validation_record_dirs"),
+                        validation_spinup_days=kwargs.get("validation_spinup_days"))
                 except Exception as _e:
                     logger.warning(f"Validation re-run skipped: {_e}")
 
@@ -2799,10 +2811,44 @@ def _best_params_from_eval_dir(eval_dir, param_names):
         return None
 
 
+def _validation_windows(validation_period):
+    """``validation_period`` as a list of ``(start, end)`` windows: one window
+    ``("2017-01-01", "2018-12-31")`` (the setup report's split after the
+    calibration window) or several, e.g. held-out test years apart from the
+    calibration window ``[("2013-03-01", "2013-12-31"), ("2019-03-01",
+    "2019-12-31")]``."""
+    if not validation_period:
+        return []
+    vp = list(validation_period)
+    if len(vp) == 2 and all(isinstance(x, str) for x in vp):
+        return [(vp[0], vp[1])]
+    return [(str(w[0]), str(w[1])) for w in vp]
+
+
+def _record_start(record_dir):
+    """First date of a LISFLOOD recording: StepStart of the probe settings
+    written next to it (``<v3>/probe_settings.xml`` for ``<v3>/openwq_record``),
+    or None."""
+    import re as _re
+    from datetime import datetime as _dt
+    for f in (Path(record_dir).parent / "probe_settings.xml",
+              Path(record_dir) / "probe_settings.xml"):
+        try:
+            m = _re.search(r'name="StepStart" value="(\d\d/\d\d/\d{4})',
+                           f.read_text(errors="replace"))
+            if m:
+                return _dt.strptime(m.group(1), "%d/%m/%Y")
+        except OSError:
+            continue
+    return None
+
+
 def _run_validation_and_combine(*, work_dir, results_dir, validation_period,
                                 best_params_real, param_names,
                                 calibration_parameters, param_handler,
-                                model_runner, obj_func, discharge=None):
+                                model_runner, obj_func, discharge=None,
+                                validation_record_dirs=None,
+                                validation_spinup_days=None):
     """Re-run the best parameters over the VALIDATION period, then write
     ``results/validation_matched_data.csv`` = calibration-best + validation
     obs/sim pairs, period-tagged, for the report's combined cal/val section.
@@ -2815,9 +2861,25 @@ def _run_validation_and_combine(*, work_dir, results_dir, validation_period,
     (proper train/test metric separation).  Best-effort: any failure just leaves
     the section's placeholder in place.  The validation eval folder gets a
     distinct id and no ``objective.txt``, so it never affects the best-eval
-    scan."""
+    scan.
+
+    Several windows / windows apart from the calibration window (held-out test
+    years, before or after it): each window is its OWN run from ``start - spin-up``
+    to its end (spin-up = the calibration's, ``validation_spinup_days`` to
+    override), scored only inside the window.  A window that starts at the
+    calibration end keeps the full-span run above.  Hosts whose run period is
+    fixed by their input (LISFLOOD replay of a recording): the window's steps
+    are replayed (``--first-step`` / ``--last-step`` from the recording's
+    StepStart), from the calibration recording or from
+    ``validation_record_dirs[window start]`` (a recording of that test year).
+    Pairs of all windows are tagged ``period = "validation"`` and
+    ``validation_window = "start..end"``."""
     import pandas as pd
+    from datetime import timedelta as _td
     _VAL_ID = 999999
+    windows = _validation_windows(validation_period)
+    if not windows:
+        return
 
     def _mk_of(score_period=None):
         # Fresh ObjectiveFunction cloned from obj_func's config.  Using a fresh
@@ -2868,64 +2930,113 @@ def _run_validation_and_combine(*, work_dir, results_dir, validation_period,
                            "skipping validation re-run.")
             return
 
-    # Run the best parameters over the FULL sim window (spin-up start → the
+    # Run the best parameters over each validation window.  Contiguous window
+    # (starts at the calibration end): the FULL sim window (spin-up start → the
     # validation end) so the model reaches the validation period with correct
     # initial conditions.  A cold start at the validation boundary gives wrong
     # states and, when the trimmed SS/forcing has no entries in a bare
-    # validation window, makes openWQ STOP.  The runner's window already starts
-    # at the spin-up (its [0]) for the calibration evals; keep that start and
-    # extend the END to the validation end.
-    eval_dir = param_handler.setup_working_directory(
-        _VAL_ID, calibration_parameters, bp_arr)
-    param_handler.apply_parameters(
-        eval_dir, calibration_parameters, bp_arr)
-    master_json = str(Path(eval_dir) / "openWQ_master.json")
+    # validation window, makes openWQ STOP.  Separate window: its own spin-up.
     _saved = model_runner.calibration_period
-    _full_start = (_saved[0] if _saved else validation_period[0])
-    model_runner.calibration_period = (_full_start, validation_period[1])
-    try:
-        ok, _rt, err = model_runner.run_single_evaluation(
-            eval_dir, master_json, _VAL_ID)
-    finally:
-        model_runner.calibration_period = _saved
-    if not ok:
-        logger.warning(f"Validation re-run did not complete: {err}")
-        return
-    val_md = None
-    try:
-        _vof = _mk_of()
-        _vof.compute(Path(eval_dir) / "openwq_out")
-        val_md = _vof.get_matched_data()
-        # Persist the validation run's FULL simulated series (spans the whole
-        # calibration+validation record at native resolution) so the report can
-        # draw a continuous best-fit line across BOTH periods — exactly like the
-        # calibration chart — instead of a line through only the sparse
-        # obs-matched points.
+    _saved_cmd = getattr(model_runner, "command_template", None)
+    _pd_saved = [pd.to_datetime(x) for x in _saved] if _saved else None
+    _sp = getattr(obj_func, "score_period", None)
+    if validation_spinup_days is not None:
+        _spin = _td(days=int(validation_spinup_days))
+    elif _pd_saved and _sp and _sp[0]:
+        _spin = max(_td(0), pd.to_datetime(_sp[0]) - _pd_saved[0])
+    else:
+        _spin = _td(0)
+    _recs = {str(k)[:10]: v for k, v in (validation_record_dirs or {}).items()}
+    val_parts, sim_parts = [], []
+    for _k, (_vs_s, _ve_s) in enumerate(windows):
+        _vs, _ve = pd.to_datetime(_vs_s), pd.to_datetime(_ve_s)
+        _contig = bool(_pd_saved) and abs((_vs - _pd_saved[1]).days) <= 1
+        _run = ((_saved[0] if _saved else _vs_s), _ve_s) if _contig else \
+            ((_vs - _spin).strftime("%Y-%m-%d"), _ve_s)
+        _cmd = _saved_cmd
+        if (not _contig and _saved_cmd and "replay.py" in _saved_cmd):
+            import re as _re
+            _m = _re.search(r"replay\.py\s+(\S+)", _saved_cmd)
+            _rec0 = _m.group(1) if _m else None
+            _rec = _recs.get(str(_vs_s)[:10]) or _recs.get(str(_vs_s)[:4]) or _rec0
+            _r0 = _record_start(_rec) if _rec else None
+            if _r0 is None:
+                logger.warning("Validation window %s..%s: start date of the "
+                               "recording %s unknown - skipped.", _vs_s, _ve_s, _rec)
+                continue
+            _first = (pd.to_datetime(_run[0]) - pd.Timestamp(_r0)).days + 1
+            _last = (_ve - pd.Timestamp(_r0)).days + 1
+            _have = len(list(Path(_rec).glob("step_*.npz")))
+            if _first < 1 or _last > _have:
+                logger.warning("Validation window %s..%s (run from %s) is not in "
+                               "the recording %s (%d steps from %s) - skipped; "
+                               "give its recording in validation_record_dirs.",
+                               _vs_s, _ve_s, _run[0], _rec, _have, _r0.date())
+                continue
+            _cmd = _saved_cmd.replace(_rec0, _rec, 1) + \
+                f" --first-step {_first} --last-step {_last}"
+        # eval_999999, then eval_9999991, eval_9999992 ...: every validation
+        # folder keeps "999999" in its name, which the eval scans skip
+        _vid = _VAL_ID if _k == 0 else int(f"{_VAL_ID}{_k}")
+        eval_dir = param_handler.setup_working_directory(
+            _vid, calibration_parameters, bp_arr)
+        param_handler.apply_parameters(
+            eval_dir, calibration_parameters, bp_arr)
+        master_json = str(Path(eval_dir) / "openWQ_master.json")
+        model_runner.calibration_period = _run
+        if _cmd is not None:
+            model_runner.command_template = _cmd
+        logger.info("Validation window %s..%s: run %s..%s%s", _vs_s, _ve_s,
+                    _run[0], _run[1], "" if _contig else " (own spin-up)")
         try:
-            _vsd = _vof.get_simulated_data()
-            if _vsd is not None and not _vsd.empty:
-                Path(results_dir).mkdir(parents=True, exist_ok=True)
-                if discharge is not None:
-                    # the validation run spans both periods: its output gives Q
-                    _vsd = discharge.simulated(_vsd, eval_dir)
-                _vsd.to_csv(Path(results_dir) / "validation_simulated_data.csv",
-                            index=False)
-                logger.info("Wrote validation_simulated_data.csv "
-                            "(full cal+val best-fit series).")
+            ok, _rt, err = model_runner.run_single_evaluation(
+                eval_dir, master_json, _vid)
+        finally:
+            model_runner.calibration_period = _saved
+            if _saved_cmd is not None:
+                model_runner.command_template = _saved_cmd
+        if not ok:
+            logger.warning(f"Validation re-run {_vs_s}..{_ve_s} did not complete: {err}")
+            continue
+        try:
+            _vof = _mk_of()
+            _vof.compute(Path(eval_dir) / "openwq_out")
+            val_md = _vof.get_matched_data()
+            # Persist the validation run's FULL simulated series so the report
+            # can draw a continuous best-fit line (across BOTH periods for a
+            # contiguous window) instead of a line through only the sparse
+            # obs-matched points.
+            try:
+                _vsd = _vof.get_simulated_data()
+                if _vsd is not None and not _vsd.empty:
+                    if discharge is not None:
+                        _vsd = discharge.simulated(_vsd, eval_dir)
+                    sim_parts.append(_vsd)
+            except Exception as _e2:
+                logger.debug(f"Validation simulated series {_vs_s}: {_e2}")
+            # The validation SECTION's pairs + metric reflect the validation
+            # WINDOW ONLY (train/test separation).
+            if (val_md is not None and not val_md.empty
+                    and "datetime" in val_md.columns):
+                _vdt = pd.to_datetime(val_md["datetime"], errors="coerce")
+                val_md = val_md[(_vdt >= _vs) & (_vdt <= _ve)].copy()
+                if not val_md.empty:
+                    val_md["validation_window"] = f"{_vs_s[:10]}..{_ve_s[:10]}"
+                    if discharge is not None:
+                        val_md = discharge.matched(val_md, eval_dir)
+                    val_parts.append(val_md)
+        except Exception as _e:
+            logger.warning(f"Validation: matching the run {_vs_s}..{_ve_s} failed: {_e}")
+    if sim_parts:
+        try:
+            Path(results_dir).mkdir(parents=True, exist_ok=True)
+            pd.concat(sim_parts, ignore_index=True).to_csv(
+                Path(results_dir) / "validation_simulated_data.csv", index=False)
+            logger.info("Wrote validation_simulated_data.csv "
+                        "(best-fit series of the validation run(s)).")
         except Exception as _e2:
-            logger.debug(
-                f"Could not persist validation_simulated_data.csv: {_e2}")
-        # The run spans the whole record for correct initial conditions, but the
-        # validation SECTION's pairs + metric must reflect the validation PERIOD
-        # ONLY (train/test separation) — keep pairs inside [val_start, val_end].
-        if (val_md is not None and not val_md.empty
-                and "datetime" in val_md.columns):
-            _vdt = pd.to_datetime(val_md["datetime"], errors="coerce")
-            _vs = pd.to_datetime(validation_period[0])
-            _ve = pd.to_datetime(validation_period[1])
-            val_md = val_md[(_vdt >= _vs) & (_vdt <= _ve)].copy()
-    except Exception as _e:
-        logger.warning(f"Validation: matching the validation run failed: {_e}")
+            logger.debug(f"Could not persist validation_simulated_data.csv: {_e2}")
+    val_md = pd.concat(val_parts, ignore_index=True) if val_parts else None
     parts = []
     if cal_md is not None and not cal_md.empty:
         cal_md = cal_md.copy()
@@ -2938,9 +3049,12 @@ def _run_validation_and_combine(*, work_dir, results_dir, validation_period,
     if not parts:
         logger.warning("Validation: no matched obs/sim pairs in either period.")
         return
+    if discharge is not None and parts and parts[0]["period"].iloc[0] == "calibration":
+        try:
+            parts[0] = discharge.matched(parts[0], _best_eval_dir(work_dir) or work_dir)
+        except Exception as _e3:
+            logger.debug(f"Validation: discharge on the calibration half: {_e3}")
     combined = pd.concat(parts, ignore_index=True)
-    if discharge is not None:
-        combined = discharge.matched(combined, eval_dir)
     results_dir = Path(results_dir)
     results_dir.mkdir(parents=True, exist_ok=True)
     combined.to_csv(results_dir / "validation_matched_data.csv", index=False)

@@ -3214,6 +3214,17 @@ def _build_interactive_settings_section(container_runtime_default: str = "docker
         <input type="hidden" id="calibration_period_end" value="">
         <input type="hidden" id="validation_period_start" value="">
         <input type="hidden" id="validation_period_end" value="">
+        <div style="margin-top:10px">
+            <label for="validation_windows" style="font-weight:600">Test windows apart from the calibration window (optional)</label>
+            <input type="text" id="validation_windows" style="width:100%" placeholder="2013-03-01..2013-12-31; 2019-03-01..2019-12-31">
+            <label for="validation_record_dirs" style="font-weight:600;margin-top:6px;display:block">Their recordings (LISFLOOD replay; optional)</label>
+            <input type="text" id="validation_record_dirs" style="width:100%" placeholder="2013-03-01=/path/lisflood/v3_2013/openwq_record; ...">
+            <p class="hint" style="font-size:12px;opacity:.8">Held-out test years before, after or apart from the calibration window.
+            Each window is its own run from (start &minus; spin-up) to its end with the best parameters and is scored only
+            inside the window; replaces the validation split above. A window not inside the calibration recording needs its
+            own recording (spin-up start to window end). Run after the calibration with <code>run.py --validate</code>, or at
+            its end.</p>
+        </div>
     </div>
 </div>
 """
@@ -5945,6 +5956,10 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     s.calibration_period_end   = (_cpe && _cpe.value) ? _cpe.value : null;
     s.validation_period_start  = (_vps && _vps.value) ? _vps.value : null;
     s.validation_period_end    = (_vpe && _vpe.value) ? _vpe.value : null;
+    var _vws = document.getElementById('validation_windows');
+    var _vrd = document.getElementById('validation_record_dirs');
+    s.validation_windows       = (_vws && _vws.value.trim()) ? _vws.value.trim() : null;
+    s.validation_record_dirs   = (_vrd && _vrd.value.trim()) ? _vrd.value.trim() : null;
     // Spatial-matching + HPC options (these are optional — the form
     // fields may not exist on older / customised reports so guard them).
     var _upoEl = document.getElementById('use_primary_only');
@@ -6344,6 +6359,26 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
       lines.push('calibration_period = None');
       lines.push('validation_period = None');
     }
+    // Held-out test windows apart from the calibration window: each its own run
+    // (start - spin-up .. end), scored inside the window; replaces the split.
+    var _vw = String(s.validation_windows || '').split(/[;\n]+/).map(function (x) { return x.trim(); })
+      .filter(function (x) { return /^\d{4}-\d{2}-\d{2}\s*\.\.\s*\d{4}-\d{2}-\d{2}$/.test(x); });
+    if (_vw.length) {
+      lines.push('# Held-out test windows (apart from the calibration window): each window is');
+      lines.push('# its own run from (start - spin-up) to its end, scored only inside it.');
+      lines.push('validation_period = [' + _vw.map(function (x) { var p = x.split('..');
+        return '(' + pyRepr(p[0].trim()) + ', ' + pyRepr(p[1].trim()) + ')'; }).join(', ') + ']');
+    }
+    var _vr = String(s.validation_record_dirs || '').split(/[;\n]+/).map(function (x) { return x.trim(); })
+      .filter(function (x) { return x.indexOf('=') > 0; });
+    if (_vr.length) {
+      lines.push('# Recording of each test window (LISFLOOD replay: spin-up start .. window end)');
+      lines.push('validation_record_dirs = {' + _vr.map(function (x) { var i = x.indexOf('=');
+        return pyRepr(x.slice(0, i).trim()) + ': ' + pyRepr(x.slice(i + 1).trim()); }).join(', ') + '}');
+    } else {
+      lines.push('validation_record_dirs = None   # test windows replay the calibration recording');
+    }
+    lines.push('validation_spinup_days = None   # None = the calibration spin-up length');
     lines.push('');
     lines.push('# Spin-up window: each evaluation SIMULATES from spinup_start');
     lines.push('# through the calibration window, but the warm-up span is NOT');
@@ -6499,7 +6534,13 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     lines.push('                        help="Regenerate the results report from the latest "');
     lines.push('                             "on-disk state and open it, then exit. Works "');
     lines.push('                             "while a run is still going (run in a 2nd terminal).")');
+    lines.push('    parser.add_argument("--validate", action="store_true",');
+    lines.push('                        help="After the calibration: re-run the best parameters "');
+    lines.push('                             "over the validation window(s), no new evaluations "');
+    lines.push('                             "(also for a completed calibration).")');
     lines.push('    args = parser.parse_args()');
+    lines.push('    if args.validate:');
+    lines.push('        args.resume = True');
     lines.push('    # CLI flags override the report default (clean_work_dir).');
     lines.push('    if args.clean:');
     lines.push('        clean_work_dir = True');
@@ -6567,7 +6608,7 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     lines.push('    # script: a --resume (e.g. a chained batch job) then stops at once.');
     lines.push('    _done_marker = os.path.join(os.path.dirname(os.path.abspath(__file__)),');
     lines.push('                                "CALIBRATION_COMPLETE.txt")');
-    lines.push('    if os.path.isfile(_done_marker):');
+    lines.push('    if os.path.isfile(_done_marker) and not args.validate:');
     lines.push('        if args.resume:');
     lines.push('            print(f"This calibration is complete ({_done_marker}) - nothing to "');
     lines.push('                  "resume. Delete that file to continue it.")');
@@ -6634,6 +6675,11 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
     lines.push('        # report adds an Observed vs Simulated (Calibration &');
     lines.push('        # Validation) section.');
     lines.push('        validation_period=validation_period,');
+    lines.push('        validation_record_dirs=validation_record_dirs,');
+    lines.push('        validation_spinup_days=validation_spinup_days,');
+    lines.push('        # --validate: no new evaluations; re-run the best over the');
+    lines.push('        # validation window(s) and rebuild the report.');
+    lines.push('        validate_only=args.validate,');
     lines.push('        # Spin-up: each eval simulates from spinup_period[0] but');
     lines.push('        # only the calibration window is scored.');
     lines.push('        spinup_period=spinup_period,');
