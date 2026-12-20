@@ -7874,12 +7874,19 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
           L.push('# LISFLOOD_OPENWQ_REPO (set in the .sbatch from the HPC fields).');
           L.push('LOCAL_PY="' + _cm[1] + '"');
           L.push('LOCAL_LF="' + _cm[2] + '"');
-          L.push('if grep -qF "$LOCAL_LF/src/lisflood/openwq/replay.py" "$RUN"; then');
-          L.push('  # (unquoted: the command sits inside a Python string; HPC paths have no spaces)');
-          L.push('  sed -i "/^command_template = /s#&& $LOCAL_PY #\\&\\& \\$OWQ_REPLAY_PY #" "$RUN"');
-          L.push('  sed -i "/^command_template = /s#$LOCAL_LF/src/lisflood/openwq/replay.py#\\$LISFLOOD_OPENWQ_REPO/src/lisflood/openwq/replay.py#" "$RUN"');
-          L.push('  echo "Replay command now uses \\$OWQ_REPLAY_PY and \\$LISFLOOD_OPENWQ_REPO."');
-          L.push('fi');
+          // a LISFLOOD clone under $ROOT was already re-pointed by the root sed above
+          // ($ROOT -> $HPC_BASE), so match that form too: otherwise the local Python
+          // stays in the command and every evaluation fails on the HPC
+          L.push('LF_HPC="${LOCAL_LF/#$ROOT/$HPC_BASE}"   # the same clone after the root re-point (clone under $ROOT)');
+          L.push('for _lf in "$LOCAL_LF" "$LF_HPC"; do');
+          L.push('  if grep -qF "$_lf/src/lisflood/openwq/replay.py" "$RUN"; then');
+          L.push('    # (unquoted: the command sits inside a Python string; HPC paths have no spaces)');
+          L.push('    sed -i "/^command_template = /s#&& $LOCAL_PY #\\&\\& \\$OWQ_REPLAY_PY #" "$RUN"');
+          L.push('    sed -i "/^command_template = /s#$_lf/src/lisflood/openwq/replay.py#\\$LISFLOOD_OPENWQ_REPO/src/lisflood/openwq/replay.py#" "$RUN"');
+          L.push('    echo "Replay command now uses \\$OWQ_REPLAY_PY and \\$LISFLOOD_OPENWQ_REPO."');
+          L.push('  fi');
+          L.push('done');
+          L.push('if grep -qF "&& $LOCAL_PY " "$RUN"; then echo "ERROR: the replay command still runs the local Python $LOCAL_PY - re-point it by hand"; exit 1; fi');
         } else {
           L.push('# NOTE: could not read the replay command - check command_template in "$RUN".');
         }
