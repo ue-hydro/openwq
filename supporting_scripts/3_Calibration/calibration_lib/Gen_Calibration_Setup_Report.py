@@ -7905,10 +7905,14 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
       L.push('# sys.path import AND the template paths (all live under config_support_lib).');
       L.push('CFG_SRC="' + (HPC.config_support_lib_src || '') + '"');
       L.push('CFG_DST="$HPC_BASE/_owq_calib_code/config_support_lib"');
-      L.push('if [ -n "$CFG_SRC" ] && [ -d "$CFG_DST" ] && grep -qF "$CFG_SRC" "$MC" "$RUN" 2>/dev/null; then');
-      L.push('  sed -i "s#$CFG_SRC#$CFG_DST#g" "$MC" "$RUN"');
-      L.push('  echo "Pointed model config at the shipped config_support_lib ($CFG_DST)."');
-      L.push('fi');
+      // a clone under $ROOT was already re-pointed by the root sed ($ROOT -> $HPC_BASE):
+      // match that form too, else the config keeps a path that does not exist on the HPC
+      L.push('for _s in "$CFG_SRC" "${CFG_SRC/#$ROOT/$HPC_BASE}"; do');
+      L.push('  if [ -n "$CFG_SRC" ] && [ -d "$CFG_DST" ] && grep -qF "$_s" "$MC" "$RUN" 2>/dev/null; then');
+      L.push('    sed -i "s#$_s#$CFG_DST#g" "$MC" "$RUN"');
+      L.push('    echo "Pointed model config at the shipped config_support_lib ($CFG_DST)."');
+      L.push('  fi');
+      L.push('done');
       L.push('# Fallback (only if the bundle was NOT shipped): re-point the baked openWQ-clone');
       L.push('# paths to a clone on the HPC instead.  Must run AFTER the CFG_SRC rewrite above');
       L.push('# so it never turns the config_support_lib path back into a (stale) clone path.');
@@ -7918,10 +7922,12 @@ def _build_interactive_js(model_config_path, calibration_work_dir,
       L.push('for _c in "$OWQ_REPO" "$OWQ_REPO/openwq"; do');
       L.push('  [ -d "$_c/supporting_scripts/1_Model_Config/config_support_lib" ] && HPC_OWQ="$_c" && break');
       L.push('done');
-      L.push('if [ -n "$LOCAL_OWQ" ] && [ -n "$HPC_OWQ" ] && grep -qF "$LOCAL_OWQ" "$MC" "$RUN" 2>/dev/null; then');
-      L.push('  sed -i "s#$LOCAL_OWQ#$HPC_OWQ#g" "$MC" "$RUN"');
-      L.push('  echo "Re-pointed residual openWQ-clone paths to $HPC_OWQ (bundle not used)."');
-      L.push('fi');
+      L.push('for _s in "$LOCAL_OWQ" "${LOCAL_OWQ/#$ROOT/$HPC_BASE}"; do   # (clone under $ROOT: see above)');
+      L.push('  if [ -n "$LOCAL_OWQ" ] && [ -n "$HPC_OWQ" ] && grep -qF "$_s" "$MC" "$RUN" 2>/dev/null; then');
+      L.push('    sed -i "s#$_s#$HPC_OWQ#g" "$MC" "$RUN"');
+      L.push('    echo "Re-pointed residual openWQ-clone paths to $HPC_OWQ (bundle not used)."');
+      L.push('  fi');
+      L.push('done');
       L.push('if [ ! -d "$CFG_DST" ] && [ -z "$HPC_OWQ" ]; then');
       L.push('  echo "WARN: neither the shipped bundle ($CFG_DST) nor a clone config_support_lib was found - the model config still points at local paths.  Re-run step 3.3 (copy), or set the openWQ clone path."');
       L.push('fi');
