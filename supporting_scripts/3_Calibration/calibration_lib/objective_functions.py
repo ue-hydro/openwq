@@ -229,6 +229,20 @@ class ObjectiveFunction:
 
         self.observations = self._load_observations()
 
+        # Reaches read from the model output. With reach_ids = "all" these are
+        # the reaches WITH observations (scored or not): only they can be
+        # matched, and a large basin has thousands of reaches (St Lawrence,
+        # 3 years daily, 8 species: ~70 million values per evaluation).
+        self._read_reaches = None
+        if isinstance(self.target_reaches, list):
+            self._read_reaches = set(self.target_reaches)
+        else:
+            _ids = set()
+            for _o in (self.observations, getattr(self, "observations_secondary", None)):
+                if _o is not None and not _o.empty and "reach_id" in _o.columns:
+                    _ids |= set(_o["reach_id"].dropna().tolist())
+            self._read_reaches = _ids or None
+
         # Scored window [start, end): observations outside it are not scored.
         # Each evaluation also simulates the spin-up, and without this filter
         # the samples that fall in the spin-up were scored with the calibration
@@ -729,11 +743,10 @@ class ObjectiveFunction:
             # by _match_obs_sim).  Keep just those so we don't melt every reach
             # × every timestep into a multi-million-row frame per eval — slow
             # and a real OOM risk under n_parallel.  None => keep all.
-            _target_set = (set(self.target_reaches)
-                           if isinstance(self.target_reaches, list) else None)
+            _target_set = self._read_reaches
 
             # Convert results to DataFrame
-            all_data = []
+            frames = []
             for key, extensions in results.items():
                 # Parse key: "COMPARTMENT@SPECIES#UNITS"
                 parts = key.split('@')
@@ -752,7 +765,8 @@ class ObjectiveFunction:
                             continue
                         # df has time index and columns like
                         # "reachID_123" (mizuRoute) or "hruId_123" (SUMMA).
-                        for col in df.columns:
+                        _pos, _rids = [], []
+                        for _ic, col in enumerate(df.columns):
                             # SUMMA writes zoned HRU ids like 'hruId_1_z1';
                             # normalise to the base feature id (int 1) so it
                             # matches the integer observation 'reach_id'.
@@ -766,15 +780,21 @@ class ObjectiveFunction:
                             if _target_set is not None and reach_id not in _target_set:
                                 continue
 
-                            for dt, val in df[col].items():
-                                all_data.append({
-                                    'datetime': dt,
-                                    'reach_id': reach_id,
-                                    'species': species,
-                                    'simulated': val
-                                })
+                            _pos.append(_ic)
+                            _rids.append(reach_id)
+                        if not _pos:
+                            continue
+                        # one block per column (all time steps of a reach, then
+                        # the next reach), built in one go
+                        _nt = len(df.index)
+                        frames.append(pd.DataFrame({
+                            'datetime': np.tile(df.index.to_numpy(), len(_pos)),
+                            'reach_id': np.repeat(np.array(_rids), _nt),
+                            'species': species,
+                            'simulated': df.iloc[:, _pos].to_numpy().ravel(order='F'),
+                        }))
 
-            return pd.DataFrame(all_data)
+            return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
         except Exception as e:
             logger.warning(f"Error reading HDF5 with library: {e}")
@@ -792,8 +812,7 @@ class ObjectiveFunction:
         h5_dir = output_dir / "HDF5"
         # Keep only target reaches/HRUs (see _extract_simulated) so the fallback
         # also avoids a multi-million-row frame per eval.  None => keep all.
-        _target_set = (set(self.target_reaches)
-                       if isinstance(self.target_reaches, list) else None)
+        _target_set = self._read_reaches
 
         for species in self.target_species:
             for compartment in self.compartments:
@@ -1094,29 +1113,32 @@ class ObjectiveFunction:
 
         matched_data = []
 
-        for _, obs_row in self.observations.iterrows():
-            obs_dt = obs_row['datetime']
-            obs_reach = obs_row['reach_id']
-            obs_species = obs_row['species']
-            obs_val = obs_row['value']
+        # The simulated series of each (reach, species) ONCE: looking it up in
+        # the whole frame for every observation cost observations x rows
+        # (Lerma-Santiago 8 min per evaluation, St Lawrence ~19 h).
+        _obs_reaches = set(self.observations['reach_id'].tolist())
+        _sim = simulated[simulated['reach_id'].isin(_obs_reaches)]
+        _series = {}
+        for (_r, _s), _g in _sim.groupby(['reach_id', 'species'], sort=False):
+            _series[(_r, _s)] = (
+                pd.to_datetime(_g['datetime']).to_numpy().astype('datetime64[ns]').astype('int64'),
+                _g['simulated'].to_numpy())
+        _one_day = pd.Timedelta(days=1).value
 
-            # Find matching simulation
-            mask = (
-                (simulated['reach_id'] == obs_reach) &
-                (simulated['species'] == obs_species)
-            )
-            sim_subset = simulated[mask]
-
-            if sim_subset.empty:
+        for obs_dt, obs_reach, obs_species, obs_val in zip(
+                self.observations['datetime'], self.observations['reach_id'],
+                self.observations['species'], self.observations['value']):
+            _ser = _series.get((obs_reach, obs_species))
+            if _ser is None or pd.isna(obs_dt):
                 continue
 
-            # Find closest time
-            time_diffs = abs(sim_subset['datetime'] - obs_dt)
-            closest_idx = time_diffs.idxmin()
-            sim_val = sim_subset.loc[closest_idx, 'simulated']
+            # Closest time (the first one when two are equally close)
+            time_diffs = np.abs(_ser[0] - pd.Timestamp(obs_dt).value)
+            closest_idx = int(time_diffs.argmin())
+            sim_val = _ser[1][closest_idx]
 
             # Only match if within reasonable time window (e.g., 1 day)
-            if time_diffs.loc[closest_idx] <= pd.Timedelta(days=1):
+            if time_diffs[closest_idx] <= _one_day:
                 matched_data.append({
                     'datetime': obs_dt,
                     'reach_id': obs_reach,

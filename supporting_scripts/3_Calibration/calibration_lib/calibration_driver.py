@@ -1519,8 +1519,15 @@ def run_calibration(
         stops all_simulated.csv from exploding to tens of GB over a 100-eval run
         (full hourly is ~350 MB/eval).  The best-fit line keeps full hourly
         resolution (simulated_data.csv, written once at end-of-run).
+        A basin-wide calibration with many stations and species still wrote
+        gigabytes per calibration (and a report of gigabytes, hours to build):
+        above _OVERLAY_BIG rows per evaluation the lines are thinned to the
+        ~200 points the overlay draws, and only the best-observed stations of
+        each species are kept, up to _OVERLAY_ROWS rows. The best fit, the
+        scores and the per-station objectives always use every station.
         Best-effort — never breaks an evaluation."""
         _OVERLAY_MAX_PTS = 2000
+        _OVERLAY_BIG, _OVERLAY_ROWS = 20000, 6000
         try:
             # Each eval's OWN series — get_simulated_data() returns the BEST
             # eval, which would stamp the running-best onto every eval_id and
@@ -1548,6 +1555,23 @@ def run_calibration(
                         _sim = _pd.concat(_parts, ignore_index=True)
                 elif len(_sim) > _OVERLAY_MAX_PTS:
                     _sim = _sim.iloc[:: (len(_sim) // _OVERLAY_MAX_PTS + 1)]
+                if len(_sim) > _OVERLAY_BIG and len(_gc) == 2:
+                    _sp = [s for s in _sim["species"].unique()]
+                    _obs = obj_func.observations
+                    _n_st = max(1, _OVERLAY_ROWS // (200 * max(1, len(_sp))))
+                    _parts = []
+                    for _s in _sp:
+                        _ss = _sim[_sim["species"] == _s]
+                        # stations by number of scored observations of the
+                        # species (ties and unobserved species: by reach id)
+                        _cnt = _obs.loc[_obs["species"] == _s, "reach_id"].value_counts()
+                        _ids = sorted(_ss["reach_id"].unique(),
+                                      key=lambda r: (-int(_cnt.get(r, 0)), r))[:_n_st]
+                        for _, _g in _ss[_ss["reach_id"].isin(_ids)].groupby("reach_id", sort=False):
+                            _parts.append(_g.iloc[:: (len(_g) // 200 + 1)]
+                                          if len(_g) > 200 else _g)
+                    if _parts:
+                        _sim = _pd.concat(_parts, ignore_index=True)
             except Exception:
                 pass  # thinning is best-effort; fall back to the full series
             _sim["eval_id"] = int(eval_id)
@@ -2648,6 +2672,7 @@ def _repair_invalid_evaluations(work_dir, model_runner, obj_func, n_workers=1):
         return (0, 0, 0)
     n_scan = n_ok = n_bad = 0
     todo = []
+    to_score = []       # model finished, job stopped before the score was written
     for d in sorted(evdir.glob("eval_*")):
         m = _re.search(r"eval_(\d+)", d.name)
         if not m or "999999" in d.name:
@@ -2665,13 +2690,33 @@ def _repair_invalid_evaluations(work_dir, model_runner, obj_func, n_workers=1):
                            f"cannot re-run; leaving as-is.")
             n_bad += 1
             continue
+        # The model run itself had finished (runtime.txt is written right after
+        # a run, with its success flag) and only the scoring was cut off:
+        # score its output instead of simulating it again.
+        try:
+            _finished = "success: True" in (d / "runtime.txt").read_text()
+        except OSError:
+            _finished = False
+        if _finished and not (d / "objective.txt").is_file() and _eval_has_valid_h5(d):
+            to_score.append((eval_id, d))
+            continue
         out = d / "openwq_out"
         if out.is_dir():
             try:
                 _sh.rmtree(out)           # drop stale/partial output
             except OSError:
                 pass
+        try:
+            (d / "runtime.txt").unlink()  # a stale flag must not outlive its output
+        except OSError:
+            pass
         todo.append((eval_id, d, master))
+
+    if to_score:
+        logger.info("Resume repair: scoring %d finished run(s) that had no score yet",
+                    len(to_score))
+        for eval_id, d in to_score:
+            n_ok, n_bad = _score_repaired_eval(eval_id, d, True, None, obj_func, n_ok, n_bad)
 
     def _rerun(item):
         eval_id, d, master = item
