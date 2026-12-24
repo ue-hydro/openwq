@@ -851,6 +851,10 @@ def extract_phreeqc_parameters(pqi_path: str) -> List[Dict]:
     * EXCHANGE: ``X  0.05   # CALIBRATE [0.001, 0.5]`` (moles of exchanger).
     * EQUILIBRIUM_PHASES: ``CO2(g)  -2.0  10   # CALIBRATE [-3.5, -1.0]`` (the
       target saturation index).
+    * PHASES: the ``-analytic`` line of a phase defined in the .pqi, e.g.
+      ``-analytic 10.56 -2.35e-2 ...   # CALIBRATE [-0.06, 0.06] Tref 10 C``:
+      the change of the phase's target per deg C around Tref (log10 units,
+      start 0 = the constant target).
     """
     import re
     if not pqi_path or not os.path.isfile(pqi_path):
@@ -875,7 +879,14 @@ def extract_phreeqc_parameters(pqi_path: str) -> List[Dict]:
         lo, hi = float(m.group(1)), float(m.group(2))
         desc = raw.split("#", 1)[1].split("CALIBRATE")[0].strip(" #") if "#" in raw else ""
         entry = None
-        if block == "CALCULATE_VALUES":
+        if block == "PHASES" and code.lower().startswith("-analytic"):
+            phase = next((c for c in (x.split("#", 1)[0].strip() for x in reversed(lines[:i]))
+                          if c and not c.startswith("-") and "=" not in c), "")
+            mt = re.search(r"Tref\s+([-+0-9.eE]+)", raw)
+            if phase and mt:
+                entry = (f"PHREEQC_slopeT_{phase}",
+                         {"block": "PHASES", "phase": phase, "tref_c": float(mt.group(1))}, 0.0)
+        elif block == "CALCULATE_VALUES":
             name = code.split()[0]
             value = None
             for nxt in lines[i + 1:]:
@@ -1098,6 +1109,25 @@ def extract_all_module_parameters(
                 f"SS_CSV_scale_{sp_clean}", species=sp,
                 initial=1.0, bounds=(0.1, 5.0),
                 description=f"Load scaling factor for {sp}"))
+        # Load files that name their own multiplier (config key
+        # "Calibration_group", e.g. the Na and the Cl file of a NaCl load): one
+        # parameter per group instead of the global / per-species ones. The
+        # files of a group start with its name (<group>.<species>.csv).
+        _grouped = {}
+        for _e in (model_config.get("ss_method_csv_config") or []):
+            if _e.get("Calibration_group"):
+                _grouped.setdefault(str(_e["Calibration_group"]), _e)
+        if _grouped:
+            ss_params = []
+            for _g, _e in _grouped.items():
+                _lo, _hi = _e.get("Calibration_bounds", (0.0, 1.5))
+                _p = make_ss_csv_scale_param(
+                    f"SS_CSV_{_g}", species="all",
+                    initial=float(_e.get("Calibration_initial", 0.0)),
+                    bounds=(float(_lo), float(_hi)),
+                    description=_e.get("Calibration_description", f"Load multiplier of {_g}"))
+                _p["path"]["file"] = _g + "."
+                ss_params.append(_p)
         for p in ss_params:
             p["source"] = "auto-extracted"
         groups["source_sink"] = ss_params

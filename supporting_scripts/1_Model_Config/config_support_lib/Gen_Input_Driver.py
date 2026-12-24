@@ -20,6 +20,7 @@ import datetime
 import json
 import os
 import re
+import shutil
 
 import Gen_Master_file as mJSON_lib
 import Gen_Config_file as cJSON_lib
@@ -898,7 +899,8 @@ def Gen_Input_Driver(
         # themselves are read by OpenWQ at runtime, not by the config generator).
 
         # Correct CSV source/sink file paths (embedded in SS JSON, read at runtime by OpenWQ)
-        if ss_method_csv_config is not None:
+        # (LISFLOOD runs without a container: its files stay where they are)
+        if ss_method_csv_config is not None and str(hostmodel).lower() != "lisflood":
             ss_method_csv_config = _correct_list_paths_for_docker(
                 ss_method_csv_config, _docker_host_root, _docker_container_root)
     else:
@@ -1392,6 +1394,20 @@ def Gen_Input_Driver(
             bgc_engine_label=_bgc_engine_label,
             chemical_species_list=_chem_species_list,
         )
+        if str(hostmodel).lower() == "lisflood":
+            # The run starts in the case folder (native, no container): the load
+            # files go into openwq_in/ and are named relative to it, so the case
+            # and every calibration evaluation (a copy of openwq_in/) carry their
+            # own files and nothing has to be re-pointed on another machine.
+            _txt = open(ss_config_filepath, encoding="utf-8").read()
+            for _e in ss_method_csv_config:
+                _src = _e.get("Filepath", "")
+                if os.path.isfile(_src):
+                    _name = os.path.basename(_src)
+                    shutil.copyfile(_src, os.path.join(os.path.dirname(ss_config_filepath), _name))
+                    _txt = _txt.replace(json.dumps(_src), json.dumps(f"openwq_in/{_name}"))
+            with open(ss_config_filepath, "w", encoding="utf-8") as _f:
+                _f.write(_txt)
     elif ss_method == "based_on_lulc" and not _clim_timeseries:
 
         ssJSON_lib.set_ss_from_copernicus_lulc_with_loads(

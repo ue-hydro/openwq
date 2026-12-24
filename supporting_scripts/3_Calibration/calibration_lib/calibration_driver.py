@@ -1958,10 +1958,17 @@ def run_calibration(
                 param_names=param_names,
                 max_evals=max_evaluations - start_eval, n_workers=n_parallel,
                 seed=random_seed,
-                n_random_starts=(0 if _prior else None),
+                # pdds_random_starts: random points of the first wave besides
+                # the initial point (None = one per worker). 0 with a
+                # pdds_schedule_offset > 0 = continue from a start point that
+                # is already calibrated: perturb it at once, and only the
+                # share of the parameters that the DDS schedule gives after
+                # that many evaluations.
+                n_random_starts=(0 if _prior else kwargs.get("pdds_random_starts")),
                 convergence_tol=kwargs.get("convergence_tol"),
                 convergence_window=kwargs.get("convergence_window"),
-                deadline=_deadline, schedule_offset=start_eval,
+                deadline=_deadline,
+                schedule_offset=start_eval + int(kwargs.get("pdds_schedule_offset") or 0),
                 prior_durations=_run_times)
             result = optimizer.optimize_async(
                 chain_objective, initial_point=initial_opt,

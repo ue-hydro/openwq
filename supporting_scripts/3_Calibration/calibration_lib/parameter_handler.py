@@ -1348,6 +1348,9 @@ class ParameterHandler:
             lines, modified = self._modify_pqi_calculate_value(lines, path.get("name", ""), value)
         elif block == "EXCHANGE":
             lines, modified = self._modify_pqi_exchange(lines, path.get("species", ""), value)
+        elif block == "PHASES":
+            lines, modified = self._modify_pqi_phase_slope(
+                lines, path.get("phase", ""), float(path.get("tref_c", 10.0)), value)
 
         if modified:
             with open(pqi_file, 'w') as f:
@@ -1507,6 +1510,50 @@ class ParameterHandler:
                 comment = ("  #" + line.split("#", 1)[1].rstrip("\n")) if "#" in line else ""
                 parts[1] = repr(float(value))
                 lines[i] = "    " + "   ".join(parts) + comment + "\n"
+                return lines, True
+        return lines, False
+
+    def _modify_pqi_phase_slope(self, lines: List[str], phase: str, tref_c: float,
+                                slope: float) -> Tuple[List[str], bool]:
+        """Make the target of a phase follow temperature: log10 K(T) of the
+        phase in the PHASES block becomes log K(T) + slope * (T - Tref).
+
+        PHREEQC: log K = A1 + A2 T + A3/T + A4 log10 T + A5/T^2 + A6 T^2 (T in
+        K), so A1 -= slope * Tref_K and A2 += slope. A phase kept at a target
+        saturation index SI then sits at SI + slope * (T - Tref) of the
+        unchanged phase: e.g. the CO2 pressure of a river that is higher (slope
+        > 0) or lower (slope < 0) in the warm season. Only for a phase defined
+        in the .pqi itself for this purpose (its own copy of the database
+        phase): every block that uses the phase follows."""
+        if slope == 0.0:                    # unchanged file = the constant target
+            return lines, any(self._pqi_code(ln) == phase for ln in lines)
+        in_block = in_phase = False
+        for i, line in enumerate(lines):
+            code = self._pqi_code(line)
+            if not code:
+                continue
+            first = code.split()[0].upper()
+            if first == "PHASES":
+                in_block, in_phase = True, False
+                continue
+            if not in_block:
+                continue
+            if first in ("SOLUTION", "EQUILIBRIUM_PHASES", "EXCHANGE", "KINETICS", "SURFACE",
+                         "RATES", "GAS_PHASE", "CALCULATE_VALUES", "SOLUTION_SPECIES",
+                         "SOLUTION_MASTER_SPECIES", "END"):
+                in_block = in_phase = False
+                continue
+            if not code.startswith("-") and "=" not in code:
+                in_phase = code == phase     # a phase name line
+                continue
+            if in_phase and first.startswith("-ANALYTIC"):
+                parts = code.split()
+                coef = [float(x) for x in parts[1:]] + [0.0, 0.0]
+                n = max(2, len(parts) - 1)
+                coef[0] -= slope * (tref_c + 273.15)
+                coef[1] += slope
+                comment = ("  #" + line.split("#", 1)[1].rstrip("\n")) if "#" in line else ""
+                lines[i] = "    " + parts[0] + " " + " ".join(f"{c:.10g}" for c in coef[:n]) + comment + "\n"
                 return lines, True
         return lines, False
 
@@ -1719,11 +1766,14 @@ class ParameterHandler:
         eval_dir : Path
             Evaluation directory
         path : Dict
-            {"species": "all"} or {"species": "N_ORG_active"}
+            {"species": "all"} or {"species": "N_ORG_active"}; for CSV loads
+            also {"species": "all", "file": "background_NaCl"} = only the files
+            whose name starts with this (one multiplier for the ions of a salt)
         scale_factor : float
             Multiplier for load values
         """
         species_filter = path.get("species", "all")
+        file_filter = path.get("file")
 
         # Find the SS JSON to get CSV paths
         ss_files = list((eval_dir / "openwq_in").glob("openWQ_SS_*.json"))
@@ -1735,6 +1785,7 @@ class ParameterHandler:
         data, header = self._read_json_with_header(ss_file)
 
         json_modified = False  # track whether any inline-JSON load was scaled
+        n_files = 0
 
         # Process each SS entry
         for key, entry in data.items():
@@ -1755,13 +1806,24 @@ class ParameterHandler:
             # the month is row[1]; for ASCII we apply the annual-mean factor
             # (seasonal scaling targets the Copernicus inline-JSON loads).
             _is_seasonal = callable(scale_factor)
+            if file_filter and not (data_format == "ASCII" and os.path.basename(
+                    entry.get("DATA", {}).get("FILEPATH", "")).startswith(file_filter)):
+                continue
             if data_format == "ASCII":
                 # External CSV loads — scale the LOAD column in the file.
                 filepath = entry.get("DATA", {}).get("FILEPATH", "")
                 if filepath:
                     _sf = ((sum(scale_factor(m) for m in range(1, 13)) / 12.0)
                            if _is_seasonal else scale_factor)
+                    # the evaluation gets its own copy of the file: the entry
+                    # points at a file shared by every evaluation, which must
+                    # keep its base loads
+                    _own = self._own_csv_copy(eval_dir, filepath)
+                    if _own != filepath:
+                        entry["DATA"]["FILEPATH"] = filepath = _own
+                        json_modified = True
                     self._scale_csv_loads(eval_dir, filepath, _sf)
+                    n_files += 1
             elif data_format == "JSON":
                 # Inline JSON loads (e.g. Copernicus LULC source/sink entries,
                 # both static- and dynamic-coefficient, and uniform or seasonal
@@ -1819,8 +1881,12 @@ class ParameterHandler:
                     f"load rows took their zone's values, {scale_factor.n_unzoned} the "
                     f"global ones")
 
-        # Persist inline-JSON edits back to the SS file.  (ASCII edits are
-        # written to their own CSV files by _scale_csv_loads directly.)
+        if file_filter and not n_files:
+            logger.warning(f"No CSV load file named '{file_filter}*' in {ss_file.name}")
+
+        # Persist inline-JSON edits (and the re-pointed CSV files) back to the
+        # SS file.  (ASCII loads are written to their own CSV files by
+        # _scale_csv_loads directly.)
         if json_modified:
             self._write_json_with_header(ss_file, data, header)
 
@@ -1835,15 +1901,17 @@ class ParameterHandler:
         they can shift PHASE - which a single constant scale never can."""
         by_sp = {}
         for param, value in ss_items:
-            sp = (param.get("path") or {}).get("species", "all")
+            _pth = param.get("path") or {}
+            sp = (_pth.get("species", "all"), _pth.get("file"))
             by_sp.setdefault(sp, []).append((param, value))
-        for sp, items in by_sp.items():
+        for (sp, _file), items in by_sp.items():
             base = [(p, v) for p, v in items if (p.get("path") or {}).get("zone") is None]
             zoned = [(p, v) for p, v in items if (p.get("path") or {}).get("zone") is not None]
             factor = self._build_month_factor(base)
             if zoned:
                 factor = self._zoned_month_factor(base, zoned, factor)
-            self._apply_ss_csv_scale(eval_dir, {"species": sp}, factor)
+            self._apply_ss_csv_scale(
+                eval_dir, {"species": sp, **({"file": _file} if _file else {})}, factor)
 
     def _zoned_month_factor(self, base: list, zoned: list, base_factor):
         """Sub-basin (cascade) load shape: the parameters carrying
@@ -1904,6 +1972,21 @@ class ParameterHandler:
                 2.0 * math.pi * (m - phase) / 12.0))
         return S0   # constant -> scalar path (unchanged)
 
+    @staticmethod
+    def _own_csv_copy(eval_dir: Path, csv_path: str) -> str:
+        """Path (relative to the evaluation, where the model runs) of this
+        evaluation's own copy of a CSV load file; the path unchanged when it is
+        already the evaluation's, or when the file is not found here."""
+        rel = f"openwq_in/{os.path.basename(csv_path)}"
+        if csv_path == rel and (Path(eval_dir) / rel).is_file():
+            return csv_path
+        # ("/code..." = the same file as the Docker container sees it)
+        for src in (Path(csv_path), Path(csv_path[5:]) if csv_path.startswith("/code/") else Path(csv_path)):
+            if src.is_file():
+                shutil.copyfile(src, Path(eval_dir) / rel)
+                return rel
+        return csv_path
+
     def _scale_csv_loads(self, eval_dir: Path, csv_path: str, scale_factor: float) -> None:
         """Scale load values in a CSV file."""
         # The CSV path may be absolute or relative
@@ -1912,11 +1995,10 @@ class ParameterHandler:
             # Extract the relative part after the mount point
             csv_path = csv_path.replace("/code/", "")
 
-        # Try to find the CSV file
-        csv_file = Path(csv_path)
+        # Try to find the CSV file (the evaluation's own copy first)
+        csv_file = Path(eval_dir) / csv_path
         if not csv_file.exists():
-            # Try relative to eval_dir
-            csv_file = eval_dir / csv_path
+            csv_file = Path(csv_path)
         if not csv_file.exists():
             logger.warning(f"CSV file not found: {csv_path}")
             return
