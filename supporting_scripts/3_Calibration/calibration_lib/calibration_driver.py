@@ -1266,12 +1266,19 @@ def run_calibration(
                 _stop_marker.unlink()
             except OSError:
                 pass
-        # ...and one that CONVERGED is complete (its budget is only a cap).
+        # ...and one that CONVERGED is complete (its budget is only a cap),
+        # unless the convergence stop has been turned OFF since
+        # (convergence_tol = None): the budget is then the target again.
         _converged_before = False
         try:
             with open(work_dir / "results" / "optimization_results.json") as _f:
                 _oj = json.load(_f)
             _converged_before = bool(_oj.get("converged")) and not _oj.get("stopped_for_time")
+            if _converged_before and kwargs.get("convergence_tol") in (None, "", 0):
+                _converged_before = False
+                logger.info("RESUME: the search had stopped as converged, but the "
+                            "convergence stop is now OFF - continuing to %d evaluations",
+                            max_evaluations)
         except Exception:
             pass
         _evd = work_dir / "evaluations"
