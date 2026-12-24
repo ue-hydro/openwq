@@ -2834,7 +2834,14 @@ def _build_calibrated_timeseries_section(
         _allsim_csv = _os.path.join(str(output_dir), "results",
                                     "all_simulated.csv")
         if _os.path.isfile(_allsim_csv):
-            _all_sim = _pd.read_csv(_allsim_csv)
+            # a file of many GB (written before the overlay was capped) needs
+            # several times its size in memory: the overlay is left out then
+            _gb = _os.path.getsize(_allsim_csv) / 1e9
+            if _gb > 2.0:
+                print(f"all_simulated.csv is {_gb:.0f} GB: the gray all-simulations "
+                      f"lines are left out of the report")
+            else:
+                _all_sim = _pd.read_csv(_allsim_csv)
         # Collapse multi-zone HRU duplicates (SUMMA) so the simulated lines
         # don't zig-zag between sub-units at each timestamp; matches how the
         # objective averages sub-units.  No-op for one-cell-per-reach data.

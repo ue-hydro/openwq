@@ -42,6 +42,55 @@ logger = logging.getLogger(__name__)
 # quietly (they still log a plain "running" line).
 _SPINNER_LOCK = threading.Lock()
 
+# The model's screen output goes to files in the evaluation folder while it
+# runs, not into this program's memory: a model that repeats a warning for
+# hours writes hundreds of MB per run, times 60 parallel runs. After the run
+# at most this much of it is read back (start + end) for the log and the
+# error checks.
+_LOG_KEEP_HEAD = 2_000_000     # bytes
+_LOG_KEEP_TAIL = 8_000_000
+
+
+def _read_log_ends(path, head=_LOG_KEEP_HEAD, tail=_LOG_KEEP_TAIL) -> str:
+    """Text of a log file: all of it, or its start and end when it is large."""
+    def _txt(b):
+        return b.decode("utf-8", "replace").replace("\r\n", "\n")
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            if size <= head + tail:
+                return _txt(f.read())
+            first = f.read(head)
+            f.seek(size - tail)
+            last = f.read()
+        return (_txt(first) + f"\n\n=== {(size - head - tail) / 1e6:.0f} MB of model "
+                f"output left out here ===\n\n" + _txt(last))
+    except OSError:
+        return ""
+
+
+def _run_logged(cmd, eval_dir, timeout=None):
+    """Drop-in for ``subprocess.run(cmd, capture_output=True, text=True)`` that
+    keeps the output on disk while the model runs. ``stdout`` / ``stderr`` of
+    the result (and of a TimeoutExpired) hold the start and end of a large
+    output, the whole of a small one."""
+    outs = [Path(eval_dir) / ".model_stdout.part", Path(eval_dir) / ".model_stderr.part"]
+    try:
+        try:
+            with open(outs[0], "wb") as fo, open(outs[1], "wb") as fe:
+                r = subprocess.run(cmd, stdout=fo, stderr=fe, timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            e.stdout, e.stderr = _read_log_ends(outs[0]), _read_log_ends(outs[1])
+            raise
+        return subprocess.CompletedProcess(r.args, r.returncode,
+                                           _read_log_ends(outs[0]), _read_log_ends(outs[1]))
+    finally:
+        for p in outs:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
 
 def _diagnose_model_failure(error_text: str) -> str:
     """Append an actionable hint to a raw model error when it matches a known,
@@ -461,7 +510,7 @@ class ModelRunner:
         """Run the (blocking) model command, showing a live single-line spinner
         on a TTY so the user can see the model is still simulating.
 
-        The container run captures all model output (``capture_output=True``),
+        The model's output goes to files in the evaluation folder (_run_logged),
         so the terminal would otherwise sit silent for the whole simulation —
         which reads as "frozen".  This animates a spinner + elapsed time (+ a
         rough % from the growing HDF5 output) until the run returns.
@@ -499,8 +548,7 @@ class ModelRunner:
                 f"Running openWQ simulation ({label}) — this is the long step; "
                 f"the model writes no per-timestep console output.")
             try:
-                return subprocess.run(cmd, capture_output=True, text=True,
-                                      timeout=self.timeout_seconds)
+                return _run_logged(cmd, eval_dir, timeout=self.timeout_seconds)
             finally:
                 self._calib_done += 1
 
@@ -550,8 +598,7 @@ class ModelRunner:
         th.start()
         _ok = False
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True,
-                                    timeout=self.timeout_seconds)
+            result = _run_logged(cmd, eval_dir, timeout=self.timeout_seconds)
             _ok = True
         finally:
             done.set()
